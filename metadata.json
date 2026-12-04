@@ -1,0 +1,6 @@
+{
+  "name": "Maths PCB Academic Portal",
+  "description": "Academic assignment and report submission portal with automated 700 KB PDF compression, Excel student roster management, and Google Drive session-semester storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

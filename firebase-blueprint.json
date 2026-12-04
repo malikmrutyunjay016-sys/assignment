@@ -1,0 +1,395 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authorized administrator identity document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 256
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "AcademicSession": {
+      "title": "AcademicSession",
+      "description": "Academic year session (e.g., 2026-2027) containing semesters.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "code": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "archived"]
+        },
+        "driveFolderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveFolderUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["name", "code", "status", "driveFolderId", "driveFolderUrl", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "AcademicSemester": {
+      "title": "AcademicSemester",
+      "description": "Semester under an academic session with a dedicated Google Drive folder.",
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "closed"]
+        },
+        "driveFolderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveFolderUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["sessionId", "sessionName", "name", "status", "driveFolderId", "driveFolderUrl", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "StudentRosterEntry": {
+      "title": "StudentRosterEntry",
+      "description": "Student record imported from Excel roster sheet by Admin.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "collegeRollNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "universityRollNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "semesterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "semesterName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "department": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["name", "collegeRollNo", "universityRollNo", "email", "sessionId", "semesterId", "sessionName", "semesterName", "department", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "AssignmentSubmission": {
+      "title": "AssignmentSubmission",
+      "description": "Student PDF assignment or report submission (strictly <= 700 KB compressed).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 256
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "collegeRollNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "universityRollNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "professorName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "documentType": {
+          "type": "string",
+          "enum": ["Assignment", "Lab Report", "Project Report", "Term Paper"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "semesterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "semesterName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "originalSizeBytes": {
+          "type": "integer"
+        },
+        "compressedSizeBytes": {
+          "type": "integer"
+        },
+        "wasCompressed": {
+          "type": "boolean"
+        },
+        "stagedFileId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveFileId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveFolderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveWebViewLink": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "driveSyncStatus": {
+          "type": "string",
+          "enum": ["synced", "pending_drive_sync"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["submitted", "reviewed", "finalized"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "ownerEmail",
+        "studentName",
+        "collegeRollNo",
+        "universityRollNo",
+        "subject",
+        "professorName",
+        "documentType",
+        "sessionId",
+        "semesterId",
+        "sessionName",
+        "semesterName",
+        "fileName",
+        "originalSizeBytes",
+        "compressedSizeBytes",
+        "wasCompressed",
+        "stagedFileId",
+        "driveFileId",
+        "driveFolderId",
+        "driveWebViewLink",
+        "driveSyncStatus",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DriveConfiguration": {
+      "title": "DriveConfiguration",
+      "description": "Central Google Drive configuration for assignmentmathspcb@gmail.com repository.",
+      "type": "object",
+      "properties": {
+        "rootFolderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "rootFolderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "rootFolderUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "connectedEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 256
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["rootFolderId", "rootFolderName", "rootFolderUrl", "connectedEmail", "updatedByUid", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Authorized admin records."
+    },
+    "/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/AcademicSession" },
+      "description": "Academic sessions."
+    },
+    "/semesters/{semesterId}": {
+      "schema": { "$ref": "#/entities/AcademicSemester" },
+      "description": "Semesters linked to academic sessions and Google Drive folders."
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentRosterEntry" },
+      "description": "Student roster entries imported from Excel sheets."
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/AssignmentSubmission" },
+      "description": "Student assignment and report PDF submissions."
+    },
+    "/driveConfig/{configId}": {
+      "schema": { "$ref": "#/entities/DriveConfiguration" },
+      "description": "Central Google Drive root folder configuration."
+    }
+  }
+}

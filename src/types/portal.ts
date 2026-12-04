@@ -1,0 +1,139 @@
+export const BOOTSTRAPPED_ADMIN_EMAILS = [
+  'malikmrutyunjay016@gmail.com',
+  'assignmentmathspcb@gmail.com',
+] as const;
+
+export const CENTRAL_DRIVE_EMAIL = 'assignmentmathspcb@gmail.com';
+export const CENTRAL_DRIVE_ROOT_FOLDER = 'Maths PCB Academic Repository';
+export const MAX_COMPRESSED_PDF_BYTES = 716_800; // 700 KB
+
+export const LIMITS = {
+  ID_MAX: 128,
+  ID_PATTERN: /^[a-zA-Z0-9_-]+$/,
+  SESSION_NAME_MIN: 2,
+  SESSION_NAME_MAX: 80,
+  SESSION_CODE_MIN: 2,
+  SESSION_CODE_MAX: 32,
+  SEMESTER_NAME_MIN: 2,
+  SEMESTER_NAME_MAX: 80,
+  STUDENT_NAME_MIN: 2,
+  STUDENT_NAME_MAX: 120,
+  ROLL_MIN: 1,
+  ROLL_MAX: 60,
+  EMAIL_MAX: 256,
+  DEPARTMENT_MAX: 100,
+  SUBJECT_MIN: 2,
+  SUBJECT_MAX: 120,
+  PROFESSOR_MIN: 2,
+  PROFESSOR_MAX: 120,
+  FILE_NAME_MAX: 200,
+  URL_MAX: 512,
+} as const;
+
+export type DocumentType = 'Assignment' | 'Lab Report' | 'Project Report' | 'Term Paper';
+export type SubmissionStatus = 'submitted' | 'reviewed' | 'finalized';
+export type DriveSyncStatus = 'synced' | 'pending_drive_sync';
+
+export interface AcademicSession {
+  id: string;
+  name: string;
+  code: string;
+  status: 'active' | 'archived';
+  driveFolderId: string;
+  driveFolderUrl: string;
+  createdByUid: string;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface AcademicSemester {
+  id: string;
+  sessionId: string;
+  sessionName: string;
+  name: string;
+  status: 'active' | 'closed';
+  driveFolderId: string;
+  driveFolderUrl: string;
+  createdByUid: string;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface StudentRosterEntry {
+  id: string;
+  name: string;
+  collegeRollNo: string;
+  universityRollNo: string;
+  email: string;
+  sessionId: string;
+  semesterId: string;
+  sessionName: string;
+  semesterName: string;
+  department: string;
+  createdByUid: string;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface AssignmentSubmission {
+  id: string;
+  ownerUid: string;
+  ownerEmail: string;
+  studentName: string;
+  collegeRollNo: string;
+  universityRollNo: string;
+  subject: string;
+  professorName: string;
+  documentType: DocumentType;
+  sessionId: string;
+  semesterId: string;
+  sessionName: string;
+  semesterName: string;
+  fileName: string;
+  originalSizeBytes: number;
+  compressedSizeBytes: number;
+  wasCompressed: boolean;
+  stagedFileId: string;
+  driveFileId: string;
+  driveFolderId: string;
+  driveWebViewLink: string;
+  driveSyncStatus: DriveSyncStatus;
+  status: SubmissionStatus;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface DriveConfiguration {
+  rootFolderId: string;
+  rootFolderName: string;
+  rootFolderUrl: string;
+  connectedEmail: string;
+  updatedByUid: string;
+  updatedAt: unknown;
+}
+
+export function isBootstrappedAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  return BOOTSTRAPPED_ADMIN_EMAILS.includes(email.trim().toLowerCase() as (typeof BOOTSTRAPPED_ADMIN_EMAILS)[number]);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  return `${(kb / 1024).toFixed(2)} MB`;
+}
+
+export function safeExternalUrl(url: string): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

@@ -1,0 +1,799 @@
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
+import multer from 'multer';
+import { createServer as createViteServer } from 'vite';
+
+dotenv.config();
+
+const execFileAsync = promisify(execFile);
+
+const PORT = Number(process.env.PORT || 3000);
+const ROOT_DIR = process.cwd();
+const DATA_DIR = path.resolve(ROOT_DIR, '.data');
+const TMP_DIR = path.resolve(DATA_DIR, 'tmp');
+const VAULT_DIR = path.resolve(DATA_DIR, 'vault');
+const ADMIN_AUTH_FILE = path.resolve(DATA_DIR, 'admin-auth.json');
+const COMPRESS_SCRIPT = path.resolve(ROOT_DIR, 'scripts', 'compress_pdf.py');
+const MAX_PDF_BYTES = 700_000;
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB input upload cap before compression
+
+const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const BOOTSTRAPPED_ADMIN_EMAILS = new Set([
+  'malikmrutyunjay016@gmail.com',
+  'assignmentmathspcb@gmail.com',
+]);
+
+for (const dir of [DATA_DIR, TMP_DIR, VAULT_DIR]) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+// Initialize Firebase Admin Auth ONLY for stateless verifyIdToken() (works on any project without IAM)
+const firebaseConfigPath = path.resolve(ROOT_DIR, 'firebase-applet-config.json');
+let firebaseProjectId = '';
+if (fs.existsSync(firebaseConfigPath)) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf8'));
+    if (cfg?.projectId && cfg.projectId !== 'remixed-project-id') {
+      firebaseProjectId = String(cfg.projectId);
+    }
+  } catch {
+    // Ignore parse error; verifyIdToken will report unconfigured if accessed
+  }
+}
+
+const adminApp = firebaseProjectId
+  ? getApps().length
+    ? getApp()
+    : initializeApp({ projectId: firebaseProjectId })
+  : null;
+
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+interface StoredAdminAuth {
+  adminId: string;
+  salt: string;
+  hash: string;
+  createdAt: string;
+}
+
+interface AdminTokenPayload {
+  sub: string;
+  role: 'admin';
+  iat: number;
+  exp: number;
+}
+
+interface VaultMetadata {
+  stagedFileId: string;
+  ownerUid: string;
+  ownerEmail: string;
+  fileName: string;
+  originalSizeBytes: number;
+  compressedSizeBytes: number;
+  wasCompressed: boolean;
+  profile: string;
+  createdAt: string;
+}
+
+function confinePath(baseDir: string, targetName: string): string {
+  const resolved = path.resolve(baseDir, targetName);
+  if (!resolved.startsWith(baseDir + path.sep)) {
+    throw new Error('Invalid file path');
+  }
+  return resolved;
+}
+
+function signAdminToken(adminId: string): string {
+  const now = Math.floor(Date.now() / 1000);
+  const payload: AdminTokenPayload = {
+    sub: adminId,
+    role: 'admin',
+    iat: now,
+    exp: now + 8 * 60 * 60,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyAdminToken(token: string): AdminTokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as AdminTokenPayload;
+    if (payload.role !== 'admin' || typeof payload.sub !== 'string' || payload.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function hashPassword(password: string, saltHex?: string): { salt: string; hash: string } {
+  const salt = saltHex || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash: derived };
+}
+
+function safeCompareStrings(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a).digest();
+  const digestB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function readStoredAdminAuth(): StoredAdminAuth | null {
+  if (!fs.existsSync(ADMIN_AUTH_FILE)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(ADMIN_AUTH_FILE, 'utf8')) as StoredAdminAuth;
+  } catch {
+    return null;
+  }
+}
+
+function getEnvAdminConfig(): { adminId: string; passcode: string } | null {
+  const passcode = process.env.ADMIN_PASSCODE?.trim() || '';
+  if (!passcode) return null;
+  const adminId = process.env.ADMIN_ID?.trim() || 'admin';
+  return { adminId, passcode };
+}
+
+async function verifyFirebaseCaller(req: Request): Promise<DecodedIdToken | null> {
+  if (!adminApp) return null;
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  try {
+    const decoded = await getAuth(adminApp).verifyIdToken(token);
+    if (!decoded.email_verified || !decoded.email) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function getAdminBearer(req: Request): AdminTokenPayload | null {
+  const header = req.headers['x-admin-authorization'] || req.headers.authorization;
+  if (typeof header !== 'string' || !header.startsWith('Bearer ')) return null;
+  return verifyAdminToken(header.slice(7).trim());
+}
+
+function sanitizeFilename(name: string): string {
+  const base = path.basename(name).replace(/[^a-zA-Z0-9._ -]/g, '_').trim();
+  if (!base) return 'document.pdf';
+  return base.toLowerCase().endsWith('.pdf') ? base.slice(0, 180) : `${base.slice(0, 175)}.pdf`;
+}
+
+function escapeDriveQuery(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_UPLOAD_BYTES,
+    files: 1,
+  },
+});
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '2mb' }));
+
+  // Health endpoint
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  // ============================================
+  // ADMIN ID & PASSWORD AUTHENTICATION ROUTES
+  // ============================================
+  app.get('/api/admin/status', (_req: Request, res: Response) => {
+    const envCfg = getEnvAdminConfig();
+    if (envCfg) {
+      return res.json({
+        configured: true,
+        envManaged: true,
+        adminIdHint: envCfg.adminId,
+      });
+    }
+    const stored = readStoredAdminAuth();
+    return res.json({
+      configured: Boolean(stored),
+      envManaged: false,
+      adminIdHint: stored?.adminId || null,
+    });
+  });
+
+  // One-time first-run admin setup when ADMIN_PASSCODE is unset
+  app.post('/api/admin/setup', (req: Request, res: Response) => {
+    if (getEnvAdminConfig()) {
+      return res.status(409).json({ error: 'Admin credentials are managed via environment secrets.' });
+    }
+    if (readStoredAdminAuth()) {
+      return res.status(409).json({ error: 'Admin credentials have already been claimed.' });
+    }
+
+    const adminId = typeof req.body?.adminId === 'string' ? req.body.adminId.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!/^[a-zA-Z0-9_@.\-]{3,64}$/.test(adminId)) {
+      return res.status(400).json({ error: 'Admin ID must be 3-64 characters (letters, numbers, ., _, -, @).' });
+    }
+    if (password.length < 8 || password.length > 128) {
+      return res.status(400).json({ error: 'Admin password must be between 8 and 128 characters.' });
+    }
+
+    const { salt, hash } = hashPassword(password);
+    const record: StoredAdminAuth = {
+      adminId,
+      salt,
+      hash,
+      createdAt: new Date().toISOString(),
+    };
+
+    try {
+      fs.writeFileSync(ADMIN_AUTH_FILE, JSON.stringify(record, null, 2), { flag: 'wx', mode: 0o600 });
+    } catch {
+      return res.status(409).json({ error: 'Admin credentials have already been initialized.' });
+    }
+
+    const token = signAdminToken(adminId);
+    return res.status(201).json({ token, adminId });
+  });
+
+  app.post('/api/admin/login', (req: Request, res: Response) => {
+    const adminId = typeof req.body?.adminId === 'string' ? req.body.adminId.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!adminId || !password) {
+      return res.status(400).json({ error: 'Admin ID and password are required.' });
+    }
+
+    const envCfg = getEnvAdminConfig();
+    if (envCfg) {
+      const idMatch = safeCompareStrings(adminId, envCfg.adminId);
+      const passMatch = safeCompareStrings(password, envCfg.passcode);
+      if (!idMatch || !passMatch) {
+        return res.status(401).json({ error: 'Invalid Admin ID or password.' });
+      }
+      return res.json({ token: signAdminToken(envCfg.adminId), adminId: envCfg.adminId });
+    }
+
+    const stored = readStoredAdminAuth();
+    if (!stored) {
+      return res.status(404).json({ error: 'Admin account not yet configured. Complete first-time setup.' });
+    }
+
+    const idMatch = safeCompareStrings(adminId, stored.adminId);
+    const { hash } = hashPassword(password, stored.salt);
+    const hashMatch = safeCompareStrings(hash, stored.hash);
+
+    if (!idMatch || !hashMatch) {
+      return res.status(401).json({ error: 'Invalid Admin ID or password.' });
+    }
+
+    return res.json({ token: signAdminToken(stored.adminId), adminId: stored.adminId });
+  });
+
+  app.get('/api/admin/me', (req: Request, res: Response) => {
+    const payload = getAdminBearer(req);
+    if (!payload) {
+      return res.status(401).json({ error: 'Unauthorized admin session.' });
+    }
+    return res.json({ authenticated: true, adminId: payload.sub });
+  });
+
+  app.post('/api/admin/google-login', async (req: Request, res: Response) => {
+    const caller = await verifyFirebaseCaller(req);
+    if (!caller || !caller.email) {
+      return res.status(401).json({ error: 'Sign in with a verified Google account first.' });
+    }
+    const email = caller.email.trim().toLowerCase();
+    if (!BOOTSTRAPPED_ADMIN_EMAILS.has(email)) {
+      return res.status(403).json({
+        error: `${email} is not an authorized administrator Google account.`,
+      });
+    }
+    return res.json({ token: signAdminToken(email), adminId: email });
+  });
+
+  // ============================================
+  // DEDICATED PDF COMPRESSION & STAGING VAULT
+  // ============================================
+  app.post('/api/pdfs/process', upload.single('file'), async (req: Request, res: Response) => {
+    const caller = await verifyFirebaseCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Please sign in with Google before uploading a PDF.' });
+    }
+
+    const file = req.file;
+    if (!file) {
+      return res.status(400).json({ error: 'No PDF file was uploaded.' });
+    }
+
+    const originalName = sanitizeFilename(file.originalname || 'document.pdf');
+    const isPdfMagic = file.buffer.subarray(0, 1024).includes(Buffer.from('%PDF-'));
+    if (!isPdfMagic) {
+      return res.status(400).json({ error: 'Only valid PDF documents are accepted.' });
+    }
+
+    const stagedFileId = crypto.randomUUID().replace(/-/g, '');
+    const tmpInput = confinePath(TMP_DIR, `${stagedFileId}_in.pdf`);
+    const vaultOutput = confinePath(VAULT_DIR, `${stagedFileId}.pdf`);
+    const vaultMetaPath = confinePath(VAULT_DIR, `${stagedFileId}.meta.json`);
+
+    try {
+      fs.writeFileSync(tmpInput, file.buffer);
+
+      const { stdout } = await execFileAsync(
+        'python3',
+        [COMPRESS_SCRIPT, tmpInput, vaultOutput, String(MAX_PDF_BYTES)],
+        { shell: false, timeout: 60_000, maxBuffer: 1024 * 1024 }
+      );
+
+      const result = JSON.parse(stdout.trim()) as {
+        ok: boolean;
+        originalBytes: number;
+        compressedBytes: number;
+        wasCompressed: boolean;
+        profile: string;
+        error?: string;
+      };
+
+      if (!result.ok || !fs.existsSync(vaultOutput)) {
+        if (fs.existsSync(vaultOutput)) fs.unlinkSync(vaultOutput);
+        return res.status(422).json({
+          error: result.error || 'Could not compress PDF within the 700 KB limit.',
+        });
+      }
+
+      const meta: VaultMetadata = {
+        stagedFileId,
+        ownerUid: caller.uid,
+        ownerEmail: (caller.email || '').toLowerCase(),
+        fileName: originalName,
+        originalSizeBytes: result.originalBytes,
+        compressedSizeBytes: result.compressedBytes,
+        wasCompressed: result.wasCompressed,
+        profile: result.profile,
+        createdAt: new Date().toISOString(),
+      };
+      fs.writeFileSync(vaultMetaPath, JSON.stringify(meta, null, 2));
+
+      return res.json({
+        stagedFileId,
+        fileName: originalName,
+        originalSizeBytes: result.originalBytes,
+        compressedSizeBytes: result.compressedBytes,
+        wasCompressed: result.wasCompressed,
+        profile: result.profile,
+      });
+    } catch (err: unknown) {
+      if (fs.existsSync(vaultOutput)) fs.unlinkSync(vaultOutput);
+      const execStdout = (err as { stdout?: string })?.stdout;
+      if (typeof execStdout === 'string' && execStdout.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(execStdout.trim()) as { error?: string };
+          if (parsed.error) {
+            return res.status(422).json({ error: parsed.error });
+          }
+        } catch {
+          // fall through to generic message
+        }
+      }
+      const message = err instanceof Error ? err.message : 'PDF processing failed.';
+      return res.status(500).json({ error: message });
+    } finally {
+      if (fs.existsSync(tmpInput)) {
+        try {
+          fs.unlinkSync(tmpInput);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+  });
+
+  // Securely retrieve a staged PDF (strict owner or admin authorization)
+  app.get('/api/vault/:stagedFileId', async (req: Request, res: Response) => {
+    const { stagedFileId } = req.params;
+    if (!SAFE_ID_REGEX.test(stagedFileId)) {
+      return res.status(400).json({ error: 'Invalid file identifier.' });
+    }
+
+    const adminSession = getAdminBearer(req);
+    const caller = await verifyFirebaseCaller(req);
+    if (!adminSession && !caller) {
+      return res.status(401).json({ error: 'Authentication required to retrieve document.' });
+    }
+
+    const pdfPath = confinePath(VAULT_DIR, `${stagedFileId}.pdf`);
+    const metaPath = confinePath(VAULT_DIR, `${stagedFileId}.meta.json`);
+    if (!fs.existsSync(pdfPath) || !fs.existsSync(metaPath)) {
+      return res.status(404).json({ error: 'Staged document not found.' });
+    }
+
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as VaultMetadata;
+    const callerEmail = (caller?.email || '').toLowerCase();
+    const isAllowed =
+      Boolean(adminSession) ||
+      (caller && (meta.ownerUid === caller.uid || BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail)));
+
+    if (!isAllowed) {
+      return res.status(403).json({ error: 'You do not have permission to retrieve this document.' });
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${sanitizeFilename(meta.fileName)}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return fs.createReadStream(pdfPath).pipe(res);
+  });
+
+  app.delete('/api/vault/:stagedFileId', async (req: Request, res: Response) => {
+    const { stagedFileId } = req.params;
+    if (!SAFE_ID_REGEX.test(stagedFileId)) {
+      return res.status(400).json({ error: 'Invalid file identifier.' });
+    }
+
+    const adminSession = getAdminBearer(req);
+    const caller = await verifyFirebaseCaller(req);
+    if (!adminSession && !caller) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+
+    const pdfPath = confinePath(VAULT_DIR, `${stagedFileId}.pdf`);
+    const metaPath = confinePath(VAULT_DIR, `${stagedFileId}.meta.json`);
+    if (!fs.existsSync(metaPath)) {
+      return res.json({ ok: true });
+    }
+
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as VaultMetadata;
+    const callerEmail = (caller?.email || '').toLowerCase();
+    const isAllowed =
+      Boolean(adminSession) ||
+      (caller && (meta.ownerUid === caller.uid || BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail)));
+
+    if (!isAllowed) {
+      return res.status(403).json({ error: 'Permission denied.' });
+    }
+
+    if (fs.existsSync(pdfPath)) fs.unlinkSync(pdfPath);
+    if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+    return res.json({ ok: true });
+  });
+
+  // ============================================
+  // GOOGLE DRIVE API PROXY ROUTES (Client Bearer Token)
+  // ============================================
+  function getDriveToken(req: Request): string | null {
+    const hdr = req.headers['x-drive-token'];
+    if (typeof hdr !== 'string' || !hdr.trim()) return null;
+    return hdr.trim();
+  }
+
+  app.post('/api/drive/ensure-folder', async (req: Request, res: Response) => {
+    const caller = await verifyFirebaseCaller(req);
+    if (!caller) return res.status(401).json({ error: 'Sign in with Google first.' });
+
+    const driveToken = getDriveToken(req);
+    if (!driveToken) return res.status(401).json({ error: 'Google Drive authorization token missing.' });
+
+    const folderName = typeof req.body?.folderName === 'string' ? req.body.folderName.trim().slice(0, 120) : '';
+    const parentId = typeof req.body?.parentId === 'string' ? req.body.parentId.trim() : '';
+
+    if (!folderName) {
+      return res.status(400).json({ error: 'Folder name is required.' });
+    }
+    if (parentId && !SAFE_ID_REGEX.test(parentId)) {
+      return res.status(400).json({ error: 'Invalid parent folder ID.' });
+    }
+
+    try {
+      const parentClause = parentId ? ` and '${escapeDriveQuery(parentId)}' in parents` : ` and 'root' in parents`;
+      const query = `name = '${escapeDriveQuery(folderName)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false${parentClause}`;
+      const searchUrl = new URL('https://www.googleapis.com/drive/v3/files');
+      searchUrl.searchParams.set('q', query);
+      searchUrl.searchParams.set('fields', 'files(id,name,webViewLink)');
+      searchUrl.searchParams.set('spaces', 'drive');
+
+      const searchRes = await fetch(searchUrl.toString(), {
+        headers: { Authorization: `Bearer ${driveToken}` },
+      });
+
+      if (!searchRes.ok) {
+        const errText = await searchRes.text();
+        return res.status(searchRes.status).json({ error: `Drive search failed: ${errText}` });
+      }
+
+      const searchJson = (await searchRes.json()) as { files?: Array<{ id: string; name: string; webViewLink?: string }> };
+      if (searchJson.files && searchJson.files.length > 0) {
+        const existingFolder = searchJson.files[0];
+        return res.json({
+          id: existingFolder.id,
+          name: existingFolder.name,
+          webViewLink: existingFolder.webViewLink || `https://drive.google.com/drive/folders/${existingFolder.id}`,
+          created: false,
+        });
+      }
+
+      const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name,webViewLink', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${driveToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          name: folderName,
+          mimeType: 'application/vnd.google-apps.folder',
+          ...(parentId ? { parents: [parentId] } : {}),
+        }),
+      });
+
+      if (!createRes.ok) {
+        const errText = await createRes.text();
+        return res.status(createRes.status).json({ error: `Drive folder creation failed: ${errText}` });
+      }
+
+      const created = (await createRes.json()) as { id: string; name: string; webViewLink?: string };
+      return res.status(201).json({
+        id: created.id,
+        name: created.name,
+        webViewLink: created.webViewLink || `https://drive.google.com/drive/folders/${created.id}`,
+        created: true,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Drive error.' });
+    }
+  });
+
+  // Upload or update staged compressed PDF into Google Drive with restricted permissions
+  app.post('/api/drive/upload-staged', async (req: Request, res: Response) => {
+    const caller = await verifyFirebaseCaller(req);
+    if (!caller) return res.status(401).json({ error: 'Sign in with Google first.' });
+
+    const driveToken = getDriveToken(req);
+    if (!driveToken) return res.status(401).json({ error: 'Google Drive authorization token missing.' });
+
+    const stagedFileId = typeof req.body?.stagedFileId === 'string' ? req.body.stagedFileId.trim() : '';
+    const folderId = typeof req.body?.folderId === 'string' ? req.body.folderId.trim() : '';
+    const targetFileName = sanitizeFilename(typeof req.body?.targetFileName === 'string' ? req.body.targetFileName : 'submission.pdf');
+    const studentEmail = typeof req.body?.studentEmail === 'string' ? req.body.studentEmail.trim().toLowerCase() : '';
+    const existingDriveFileId = typeof req.body?.existingDriveFileId === 'string' ? req.body.existingDriveFileId.trim() : '';
+
+    if (!SAFE_ID_REGEX.test(stagedFileId)) {
+      return res.status(400).json({ error: 'Invalid staged file ID.' });
+    }
+    if (folderId && !SAFE_ID_REGEX.test(folderId)) {
+      return res.status(400).json({ error: 'Invalid Drive folder ID.' });
+    }
+    if (existingDriveFileId && !SAFE_ID_REGEX.test(existingDriveFileId)) {
+      return res.status(400).json({ error: 'Invalid existing Drive file ID.' });
+    }
+
+    const pdfPath = confinePath(VAULT_DIR, `${stagedFileId}.pdf`);
+    const metaPath = confinePath(VAULT_DIR, `${stagedFileId}.meta.json`);
+    if (!fs.existsSync(pdfPath) || !fs.existsSync(metaPath)) {
+      return res.status(404).json({ error: 'Compressed PDF not found in staging vault.' });
+    }
+
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as VaultMetadata;
+    const callerEmail = (caller.email || '').toLowerCase();
+    const canUpload = meta.ownerUid === caller.uid || BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail);
+    if (!canUpload) {
+      return res.status(403).json({ error: 'Permission denied to upload this document.' });
+    }
+
+    const pdfBytes = fs.readFileSync(pdfPath);
+    if (pdfBytes.length > 716_800) {
+      return res.status(422).json({ error: 'File exceeds 700 KB limit.' });
+    }
+
+    try {
+      let fileResult: { id: string; name: string; webViewLink?: string };
+
+      if (existingDriveFileId) {
+        // Update existing Drive file content + metadata
+        const updateMetaRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(existingDriveFileId)}?fields=id,name,webViewLink`,
+          {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${driveToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ name: targetFileName }),
+          }
+        );
+
+        const updateMediaRes = await fetch(
+          `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingDriveFileId)}?uploadType=media&fields=id,name,webViewLink`,
+          {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${driveToken}`,
+              'Content-Type': 'application/pdf',
+            },
+            body: pdfBytes,
+          }
+        );
+
+        if (!updateMetaRes.ok || !updateMediaRes.ok) {
+          const errText = await updateMediaRes.text();
+          return res.status(updateMediaRes.status).json({ error: `Drive update failed: ${errText}` });
+        }
+        fileResult = (await updateMediaRes.json()) as { id: string; name: string; webViewLink?: string };
+      } else {
+        // Create new multipart upload into target Session-Semester folder
+        const boundary = `mathspcb_${crypto.randomBytes(12).toString('hex')}`;
+        const metadataJson = JSON.stringify({
+          name: targetFileName,
+          mimeType: 'application/pdf',
+          ...(folderId ? { parents: [folderId] } : {}),
+        });
+
+        const preamble = Buffer.from(
+          `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataJson}\r\n` +
+            `--${boundary}\r\nContent-Type: application/pdf\r\n\r\n`,
+          'utf8'
+        );
+        const epilogue = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+        const multipartBody = Buffer.concat([preamble, pdfBytes, epilogue]);
+
+        const uploadRes = await fetch(
+          'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink',
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${driveToken}`,
+              'Content-Type': `multipart/related; boundary=${boundary}`,
+            },
+            body: multipartBody,
+          }
+        );
+
+        if (!uploadRes.ok) {
+          const errText = await uploadRes.text();
+          return res.status(uploadRes.status).json({ error: `Drive upload failed: ${errText}` });
+        }
+
+        fileResult = (await uploadRes.json()) as { id: string; name: string; webViewLink?: string };
+      }
+
+      // Enforce secure restricted permissions: grant reader access ONLY to submitting student if different from Drive owner
+      if (studentEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(studentEmail) && studentEmail !== callerEmail) {
+        try {
+          await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileResult.id)}/permissions?sendNotificationEmail=false`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${driveToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                role: 'reader',
+                type: 'user',
+                emailAddress: studentEmail,
+              }),
+            }
+          );
+        } catch {
+          // Non-fatal if target email does not resolve to a Google account
+        }
+      }
+
+      return res.json({
+        driveFileId: fileResult.id,
+        driveWebViewLink: fileResult.webViewLink || `https://drive.google.com/file/d/${fileResult.id}/view`,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Drive upload failed.' });
+    }
+  });
+
+  // Stream a Drive file securely using caller's verified OAuth token
+  app.get('/api/drive/download/:driveFileId', async (req: Request, res: Response) => {
+    const caller = await verifyFirebaseCaller(req);
+    if (!caller) return res.status(401).json({ error: 'Sign in required.' });
+
+    const driveToken = getDriveToken(req);
+    if (!driveToken) return res.status(401).json({ error: 'Drive token required.' });
+
+    const { driveFileId } = req.params;
+    if (!SAFE_ID_REGEX.test(driveFileId)) {
+      return res.status(400).json({ error: 'Invalid Drive file ID.' });
+    }
+
+    try {
+      const driveRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media`,
+        { headers: { Authorization: `Bearer ${driveToken}` } }
+      );
+      if (!driveRes.ok) {
+        return res.status(driveRes.status).json({ error: 'Unable to retrieve file from Google Drive.' });
+      }
+      const arrayBuf = await driveRes.arrayBuffer();
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'inline; filename="submission.pdf"');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.send(Buffer.from(arrayBuf));
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Drive retrieval failed.' });
+    }
+  });
+
+  app.delete('/api/drive/file/:driveFileId', async (req: Request, res: Response) => {
+    const caller = await verifyFirebaseCaller(req);
+    if (!caller) return res.status(401).json({ error: 'Sign in required.' });
+
+    const driveToken = getDriveToken(req);
+    if (!driveToken) return res.status(401).json({ error: 'Drive token required.' });
+
+    const { driveFileId } = req.params;
+    if (!SAFE_ID_REGEX.test(driveFileId)) {
+      return res.status(400).json({ error: 'Invalid Drive file ID.' });
+    }
+
+    try {
+      const driveRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${driveToken}` },
+        }
+      );
+      if (!driveRes.ok && driveRes.status !== 404) {
+        return res.status(driveRes.status).json({ error: 'Failed to delete file in Google Drive.' });
+      }
+      return res.json({ ok: true });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Drive delete failed.' });
+    }
+  });
+
+  // Multer error handler
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof multer.MulterError) {
+      return res.status(400).json({ error: `Upload error: ${err.message}` });
+    }
+    return next(err);
+  });
+
+  // Vite dev middleware or production static assets
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

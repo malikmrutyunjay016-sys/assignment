@@ -1,0 +1,2019 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  onSnapshot,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import { User } from 'firebase/auth';
+import ExcelJS from 'exceljs';
+import {
+  CheckCircle2,
+  CloudUpload,
+  Download,
+  ExternalLink,
+  Eye,
+  FileSpreadsheet,
+  FolderPlus,
+  KeyRound,
+  Lock,
+  LogOut,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import {
+  deleteDriveFile,
+  deleteVaultFile,
+  ensureDriveFolder,
+  getAdminStatus,
+  loginAdmin,
+  loginAdminWithGoogle,
+  setupAdminCredentials,
+  uploadStagedToDrive,
+} from '../lib/api';
+import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  AcademicSemester,
+  AcademicSession,
+  AssignmentSubmission,
+  CENTRAL_DRIVE_EMAIL,
+  CENTRAL_DRIVE_ROOT_FOLDER,
+  DriveConfiguration,
+  formatBytes,
+  isBootstrappedAdminEmail,
+  LIMITS,
+  safeExternalUrl,
+  StudentRosterEntry,
+  SubmissionStatus,
+} from '../types/portal';
+import { ConfirmDialog } from './ConfirmDialog';
+import { GoogleSignInButton } from './GoogleSignInButton';
+import { PdfPreviewModal } from './PdfPreviewModal';
+
+interface AdminPortalProps {
+  user: User | null;
+  hasDriveToken: boolean;
+  signingIn: boolean;
+  onGoogleSignIn: () => Promise<boolean>;
+  adminToken: string | null;
+  adminId: string | null;
+  onAdminAuthenticated: (token: string, id: string) => void;
+  onAdminLogout: () => void;
+}
+
+type AdminTab = 'sessions' | 'students' | 'submissions';
+
+interface ParsedExcelStudent {
+  name: string;
+  collegeRollNo: string;
+  universityRollNo: string;
+  email: string;
+  department: string;
+}
+
+function normalizeHeader(h: string): string {
+  return h.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function pickColumn(row: Record<string, unknown>, candidates: string[]): string {
+  const keys = Object.keys(row);
+  for (const cand of candidates) {
+    const found = keys.find((k) => normalizeHeader(k) === cand);
+    if (found && row[found] !== undefined && row[found] !== null) {
+      return String(row[found]).trim();
+    }
+  }
+  return '';
+}
+
+export function AdminPortal({
+  user,
+  hasDriveToken,
+  signingIn,
+  onGoogleSignIn,
+  adminToken,
+  adminId,
+  onAdminAuthenticated,
+  onAdminLogout,
+}: AdminPortalProps) {
+  // Admin Auth UI state
+  const [authLoading, setAuthLoading] = useState(true);
+  const [adminConfigured, setAdminConfigured] = useState(true);
+  const [envManaged, setEnvManaged] = useState(false);
+  const [inputAdminId, setInputAdminId] = useState('');
+  const [inputPassword, setInputPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  // Admin Workspace state
+  const [activeTab, setActiveTab] = useState<AdminTab>('sessions');
+  const [sessions, setSessions] = useState<AcademicSession[]>([]);
+  const [semesters, setSemesters] = useState<AcademicSemester[]>([]);
+  const [students, setStudents] = useState<StudentRosterEntry[]>([]);
+  const [submissions, setSubmissions] = useState<AssignmentSubmission[]>([]);
+  const [driveConfig, setDriveConfig] = useState<DriveConfiguration | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+
+  // Session & Semester creation
+  const [newSessionName, setNewSessionName] = useState('');
+  const [newSessionCode, setNewSessionCode] = useState('');
+  const [creatingSession, setCreatingSession] = useState(false);
+
+  const [newSemSessionId, setNewSemSessionId] = useState('');
+  const [newSemName, setNewSemName] = useState('');
+  const [creatingSemester, setCreatingSemester] = useState(false);
+  const [syncingDrive, setSyncingDrive] = useState(false);
+
+  // Excel Student Roster import
+  const excelInputRef = useRef<HTMLInputElement | null>(null);
+  const [importSessionId, setImportSessionId] = useState('');
+  const [importSemesterId, setImportSemesterId] = useState('');
+  const [parsedRoster, setParsedRoster] = useState<ParsedExcelStudent[]>([]);
+  const [importingRoster, setImportingRoster] = useState(false);
+  const [studentSearch, setStudentSearch] = useState('');
+  const [showAddStudent, setShowAddStudent] = useState(false);
+  const [manualStudent, setManualStudent] = useState<ParsedExcelStudent>({
+    name: '',
+    collegeRollNo: '',
+    universityRollNo: '',
+    email: '',
+    department: 'Mathematics & PCB',
+  });
+
+  // Submissions filters & preview
+  const [subSearch, setSubSearch] = useState('');
+  const [filterSessionId, setFilterSessionId] = useState('all');
+  const [filterSemesterId, setFilterSemesterId] = useState('all');
+  const [filterDriveSync, setFilterDriveSync] = useState<'all' | 'synced' | 'pending_drive_sync'>('all');
+  const [previewSubmission, setPreviewSubmission] = useState<AssignmentSubmission | null>(null);
+
+  // Explicit Confirmation modal state
+  const [confirmState, setConfirmState] = useState<{
+    open: boolean;
+    title: string;
+    description: string;
+    confirmLabel: string;
+    destructive?: boolean;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  // Load admin setup status
+  useEffect(() => {
+    let cancelled = false;
+    async function loadStatus() {
+      try {
+        const status = await getAdminStatus();
+        if (!cancelled) {
+          setAdminConfigured(status.configured);
+          setEnvManaged(status.envManaged);
+          if (status.adminIdHint) setInputAdminId(status.adminIdHint);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setAuthError(err instanceof Error ? err.message : 'Unable to check admin status.');
+        }
+      } finally {
+        if (!cancelled) setAuthLoading(false);
+      }
+    }
+    loadStatus();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const isFirebaseAdmin = Boolean(user && user.emailVerified && isBootstrappedAdminEmail(user.email));
+
+  // Subscribe to Firestore collections only when both Admin credentials AND Firebase Admin Google Auth are active
+  useEffect(() => {
+    if (!adminToken || !isFirebaseAdmin) {
+      setSessions([]);
+      setSemesters([]);
+      setStudents([]);
+      setSubmissions([]);
+      setDriveConfig(null);
+      return;
+    }
+
+    const unsubSessions = onSnapshot(
+      collection(db, 'sessions'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AcademicSession);
+        list.sort((a, b) => a.name.localeCompare(b.name));
+        setSessions(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'sessions')
+    );
+
+    const unsubSemesters = onSnapshot(
+      collection(db, 'semesters'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AcademicSemester);
+        list.sort((a, b) => a.name.localeCompare(b.name));
+        setSemesters(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'semesters')
+    );
+
+    const unsubStudents = onSnapshot(
+      collection(db, 'students'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as StudentRosterEntry);
+        list.sort((a, b) => a.collegeRollNo.localeCompare(b.collegeRollNo));
+        setStudents(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'students')
+    );
+
+    const unsubSubmissions = onSnapshot(
+      collection(db, 'submissions'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AssignmentSubmission);
+        list.sort((a, b) => {
+          const tA = (a.updatedAt as { seconds?: number })?.seconds ?? 0;
+          const tB = (b.updatedAt as { seconds?: number })?.seconds ?? 0;
+          return tB - tA;
+        });
+        setSubmissions(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'submissions')
+    );
+
+    const unsubDriveCfg = onSnapshot(
+      doc(db, 'driveConfig', 'central'),
+      (snap) => {
+        if (snap.exists()) {
+          setDriveConfig(snap.data() as DriveConfiguration);
+        } else {
+          setDriveConfig(null);
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.GET, 'driveConfig/central')
+    );
+
+    return () => {
+      unsubSessions();
+      unsubSemesters();
+      unsubStudents();
+      unsubSubmissions();
+      unsubDriveCfg();
+    };
+  }, [adminToken, isFirebaseAdmin]);
+
+  // Default dropdown selections
+  useEffect(() => {
+    if (sessions.length > 0) {
+      if (!newSemSessionId) setNewSemSessionId(sessions[0].id);
+      if (!importSessionId) setImportSessionId(sessions[0].id);
+    }
+  }, [sessions, newSemSessionId, importSessionId]);
+
+  const importSemesters = useMemo(
+    () => semesters.filter((s) => s.sessionId === importSessionId),
+    [semesters, importSessionId]
+  );
+
+  useEffect(() => {
+    if (importSemesters.length > 0 && !importSemesters.some((s) => s.id === importSemesterId)) {
+      setImportSemesterId(importSemesters[0].id);
+    } else if (importSemesters.length === 0) {
+      setImportSemesterId('');
+    }
+  }, [importSemesters, importSemesterId]);
+
+  const pendingSyncCount = useMemo(
+    () => submissions.filter((s) => s.driveSyncStatus === 'pending_drive_sync').length,
+    [submissions]
+  );
+
+  const filteredStudents = useMemo(() => {
+    const q = studentSearch.trim().toLowerCase();
+    if (!q) return students;
+    return students.filter(
+      (st) =>
+        st.name.toLowerCase().includes(q) ||
+        st.collegeRollNo.toLowerCase().includes(q) ||
+        st.universityRollNo.toLowerCase().includes(q) ||
+        st.email.toLowerCase().includes(q) ||
+        st.sessionName.toLowerCase().includes(q) ||
+        st.semesterName.toLowerCase().includes(q)
+    );
+  }, [students, studentSearch]);
+
+  const filteredSubmissions = useMemo(() => {
+    const q = subSearch.trim().toLowerCase();
+    return submissions.filter((sub) => {
+      if (filterSessionId !== 'all' && sub.sessionId !== filterSessionId) return false;
+      if (filterSemesterId !== 'all' && sub.semesterId !== filterSemesterId) return false;
+      if (filterDriveSync !== 'all' && sub.driveSyncStatus !== filterDriveSync) return false;
+      if (!q) return true;
+      return (
+        sub.studentName.toLowerCase().includes(q) ||
+        sub.collegeRollNo.toLowerCase().includes(q) ||
+        sub.universityRollNo.toLowerCase().includes(q) ||
+        sub.subject.toLowerCase().includes(q) ||
+        sub.professorName.toLowerCase().includes(q) ||
+        sub.fileName.toLowerCase().includes(q)
+      );
+    });
+  }, [submissions, subSearch, filterSessionId, filterSemesterId, filterDriveSync]);
+
+  // ============================================
+  // ADMIN CREDENTIAL HANDLERS
+  // ============================================
+  const handleAdminAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+
+    if (!adminConfigured) {
+      if (inputPassword !== confirmPassword) {
+        setAuthError('Passwords do not match.');
+        return;
+      }
+      if (inputPassword.length < 8) {
+        setAuthError('Password must be at least 8 characters.');
+        return;
+      }
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const res = adminConfigured
+        ? await loginAdmin(inputAdminId.trim(), inputPassword)
+        : await setupAdminCredentials(inputAdminId.trim(), inputPassword);
+      setAdminConfigured(true);
+      setInputPassword('');
+      setConfirmPassword('');
+      onAdminAuthenticated(res.token, res.adminId);
+    } catch (err: unknown) {
+      setAuthError(err instanceof Error ? err.message : 'Authentication failed.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  // ============================================
+  // GOOGLE DRIVE ROOT & FOLDER PROVISIONING
+  // ============================================
+  const ensureRootDriveFolder = async (): Promise<DriveConfiguration> => {
+    if (!user?.email) throw new Error('Google sign-in required.');
+    const rootFolder = await ensureDriveFolder(CENTRAL_DRIVE_ROOT_FOLDER);
+    const cfg: DriveConfiguration = {
+      rootFolderId: rootFolder.id,
+      rootFolderName: rootFolder.name,
+      rootFolderUrl: rootFolder.webViewLink,
+      connectedEmail: user.email.toLowerCase(),
+      updatedByUid: user.uid,
+      updatedAt: serverTimestamp(),
+    };
+    try {
+      await setDoc(doc(db, 'driveConfig', 'central'), cfg);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'driveConfig/central');
+    }
+    return cfg;
+  };
+
+  const handleInitializeDriveRoot = async () => {
+    if (!hasDriveToken) {
+      setFeedback({ kind: 'error', text: 'Sign in with Google to authorize Drive folder creation.' });
+      return;
+    }
+    setSyncingDrive(true);
+    setFeedback(null);
+    try {
+      const cfg = await ensureRootDriveFolder();
+      setFeedback({
+        kind: 'success',
+        text: `Connected central Google Drive repository "${cfg.rootFolderName}" (${cfg.connectedEmail}).`,
+      });
+    } catch (err: unknown) {
+      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Drive setup failed.' });
+    } finally {
+      setSyncingDrive(false);
+    }
+  };
+
+  const provisionSessionFolder = async (session: AcademicSession): Promise<string> => {
+    const rootId = driveConfig?.rootFolderId || (await ensureRootDriveFolder()).rootFolderId;
+    const folder = await ensureDriveFolder(`Session ${session.name}`, rootId);
+    try {
+      await updateDoc(doc(db, 'sessions', session.id), {
+        driveFolderId: folder.id,
+        driveFolderUrl: folder.webViewLink,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `sessions/${session.id}`);
+    }
+    return folder.id;
+  };
+
+  const provisionSemesterFolder = async (semester: AcademicSemester): Promise<string> => {
+    const parentSession = sessions.find((s) => s.id === semester.sessionId);
+    if (!parentSession) throw new Error('Parent session not found.');
+    const sessionFolderId = parentSession.driveFolderId || (await provisionSessionFolder(parentSession));
+    const folder = await ensureDriveFolder(semester.name, sessionFolderId);
+    try {
+      await updateDoc(doc(db, 'semesters', semester.id), {
+        driveFolderId: folder.id,
+        driveFolderUrl: folder.webViewLink,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `semesters/${semester.id}`);
+    }
+    return folder.id;
+  };
+
+  // ============================================
+  // SESSIONS & SEMESTERS CRUD
+  // ============================================
+  const handleCreateSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const name = newSessionName.trim();
+    const rawCode = newSessionCode.trim() || name.replace(/[^a-zA-Z0-9_-]/g, '-');
+    if (name.length < LIMITS.SESSION_NAME_MIN || name.length > LIMITS.SESSION_NAME_MAX) {
+      setFeedback({ kind: 'error', text: 'Session name must be 2–80 characters.' });
+      return;
+    }
+    if (!LIMITS.ID_PATTERN.test(rawCode) || rawCode.length < LIMITS.SESSION_CODE_MIN || rawCode.length > LIMITS.SESSION_CODE_MAX) {
+      setFeedback({ kind: 'error', text: 'Session code may only contain letters, numbers, underscores, and hyphens.' });
+      return;
+    }
+
+    setCreatingSession(true);
+    setFeedback(null);
+    try {
+      let driveFolderId = '';
+      let driveFolderUrl = '';
+      if (hasDriveToken) {
+        const rootId = driveConfig?.rootFolderId || (await ensureRootDriveFolder()).rootFolderId;
+        const folder = await ensureDriveFolder(`Session ${name}`, rootId);
+        driveFolderId = folder.id;
+        driveFolderUrl = folder.webViewLink;
+      }
+
+      const ref = doc(collection(db, 'sessions'));
+      try {
+        await setDoc(ref, {
+          name,
+          code: rawCode,
+          status: 'active',
+          driveFolderId,
+          driveFolderUrl,
+          createdByUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `sessions/${ref.id}`);
+      }
+
+      setNewSessionName('');
+      setNewSessionCode('');
+      setFeedback({
+        kind: 'success',
+        text: driveFolderId
+          ? `Created session "${name}" with Google Drive folder.`
+          : `Created session "${name}". Connect Google Drive to provision its folder.`,
+      });
+    } catch (err: unknown) {
+      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Failed to create session.' });
+    } finally {
+      setCreatingSession(false);
+    }
+  };
+
+  const handleCreateSemester = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const parentSession = sessions.find((s) => s.id === newSemSessionId);
+    const name = newSemName.trim();
+    if (!parentSession) {
+      setFeedback({ kind: 'error', text: 'Select a valid parent session first.' });
+      return;
+    }
+    if (name.length < LIMITS.SEMESTER_NAME_MIN || name.length > LIMITS.SEMESTER_NAME_MAX) {
+      setFeedback({ kind: 'error', text: 'Semester name must be 2–80 characters.' });
+      return;
+    }
+
+    setCreatingSemester(true);
+    setFeedback(null);
+    try {
+      let driveFolderId = '';
+      let driveFolderUrl = '';
+      if (hasDriveToken) {
+        const parentDriveId = parentSession.driveFolderId || (await provisionSessionFolder(parentSession));
+        const folder = await ensureDriveFolder(name, parentDriveId);
+        driveFolderId = folder.id;
+        driveFolderUrl = folder.webViewLink;
+      }
+
+      const ref = doc(collection(db, 'semesters'));
+      try {
+        await setDoc(ref, {
+          sessionId: parentSession.id,
+          sessionName: parentSession.name,
+          name,
+          status: 'active',
+          driveFolderId,
+          driveFolderUrl,
+          createdByUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `semesters/${ref.id}`);
+      }
+
+      setNewSemName('');
+      setFeedback({
+        kind: 'success',
+        text: driveFolderId
+          ? `Created "${name}" under "${parentSession.name}" with a dedicated Google Drive folder.`
+          : `Created "${name}" under "${parentSession.name}".`,
+      });
+    } catch (err: unknown) {
+      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Failed to create semester.' });
+    } finally {
+      setCreatingSemester(false);
+    }
+  };
+
+  // ============================================
+  // EXCEL STUDENT ROSTER PARSING & IMPORT
+  // ============================================
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadSampleExcel = async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Students');
+    ws.columns = [
+      { header: 'Name', key: 'name', width: 24 },
+      { header: 'College Roll No', key: 'collegeRollNo', width: 20 },
+      { header: 'University Roll No', key: 'universityRollNo', width: 20 },
+      { header: 'Email', key: 'email', width: 30 },
+      { header: 'Department', key: 'department', width: 24 },
+    ];
+    ws.addRow({
+      name: 'Ananya Sharma',
+      collegeRollNo: 'MATH-2026-001',
+      universityRollNo: '24010019001',
+      email: 'ananya.sharma@example.com',
+      department: 'Mathematics & PCB',
+    });
+    ws.addRow({
+      name: 'Rohan Verma',
+      collegeRollNo: 'MATH-2026-002',
+      universityRollNo: '24010019002',
+      email: 'rohan.verma@example.com',
+      department: 'Mathematics & PCB',
+    });
+    const buffer = await wb.xlsx.writeBuffer();
+    triggerBlobDownload(
+      new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+      'Student_Roster_Template.xlsx'
+    );
+  };
+
+  const parseCsvRows = (text: string): Record<string, unknown>[] => {
+    const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (lines.length < 2) return [];
+    const splitCsvLine = (line: string): string[] => {
+      const cols: string[] = [];
+      let current = '';
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+          inQuotes = !inQuotes;
+        } else if (ch === ',' && !inQuotes) {
+          cols.push(current.trim());
+          current = '';
+        } else {
+          current += ch;
+        }
+      }
+      cols.push(current.trim());
+      return cols;
+    };
+    const headers = splitCsvLine(lines[0]);
+    return lines.slice(1).map((line) => {
+      const vals = splitCsvLine(line);
+      const record: Record<string, unknown> = {};
+      headers.forEach((h, idx) => {
+        record[h] = vals[idx] ?? '';
+      });
+      return record;
+    });
+  };
+
+  const handleExcelUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    setFeedback(null);
+    setParsedRoster([]);
+    if (!file) return;
+
+    try {
+      let rows: Record<string, unknown>[] = [];
+      if (file.name.toLowerCase().endsWith('.csv')) {
+        const text = await file.text();
+        rows = parseCsvRows(text);
+      } else {
+        const buf = await file.arrayBuffer();
+        const wb = new ExcelJS.Workbook();
+        await wb.xlsx.load(buf);
+        const ws = wb.worksheets[0];
+        if (!ws) throw new Error('No worksheet found in Excel file.');
+        const headers: string[] = [];
+        ws.eachRow((row, rowNumber) => {
+          const vals = row.values as unknown[];
+          if (rowNumber === 1) {
+            for (let i = 1; i < vals.length; i++) {
+              headers[i] = String(vals[i] ?? '').trim();
+            }
+          } else {
+            const record: Record<string, unknown> = {};
+            for (let i = 1; i < headers.length; i++) {
+              const hdr = headers[i];
+              if (!hdr) continue;
+              const cellVal = vals[i];
+              if (cellVal && typeof cellVal === 'object' && 'text' in cellVal) {
+                record[hdr] = String((cellVal as { text: unknown }).text ?? '');
+              } else {
+                record[hdr] = cellVal ?? '';
+              }
+            }
+            rows.push(record);
+          }
+        });
+      }
+
+      const mapped: ParsedExcelStudent[] = [];
+      for (const row of rows) {
+        const name = pickColumn(row, ['name', 'studentname', 'fullname', 'student']).slice(0, LIMITS.STUDENT_NAME_MAX);
+        const collegeRollNo = pickColumn(row, ['collegerollno', 'collegeroll', 'crollno', 'rollno', 'roll']).slice(
+          0,
+          LIMITS.ROLL_MAX
+        );
+        const universityRollNo = pickColumn(row, [
+          'universityrollno',
+          'universityroll',
+          'univrollno',
+          'urollno',
+          'registrationno',
+        ]).slice(0, LIMITS.ROLL_MAX);
+        const email = pickColumn(row, ['email', 'studentemail', 'emailaddress', 'gmail'])
+          .toLowerCase()
+          .slice(0, LIMITS.EMAIL_MAX);
+        const department = (
+          pickColumn(row, ['department', 'dept', 'course', 'branch', 'stream']) || 'Mathematics & PCB'
+        ).slice(0, LIMITS.DEPARTMENT_MAX);
+
+        if (name && collegeRollNo && universityRollNo) {
+          mapped.push({ name, collegeRollNo, universityRollNo, email, department });
+        }
+      }
+
+      if (mapped.length === 0) {
+        setFeedback({
+          kind: 'error',
+          text: 'No valid student rows found. Ensure columns include Name, College Roll No, and University Roll No (.xlsx or .csv).',
+        });
+        return;
+      }
+
+      setParsedRoster(mapped);
+    } catch (err: unknown) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Unable to parse spreadsheet. Save legacy .xls files as .xlsx or .csv.',
+      });
+    }
+  };
+
+  const handleImportParsedRoster = async () => {
+    if (!user || parsedRoster.length === 0) return;
+    const targetSession = sessions.find((s) => s.id === importSessionId);
+    const targetSemester = semesters.find((s) => s.id === importSemesterId);
+    if (!targetSession || !targetSemester) {
+      setFeedback({ kind: 'error', text: 'Select a valid target Session and Semester before importing.' });
+      return;
+    }
+
+    setImportingRoster(true);
+    setFeedback(null);
+
+    try {
+      const chunkSize = 400;
+      for (let i = 0; i < parsedRoster.length; i += chunkSize) {
+        const chunk = parsedRoster.slice(i, i + chunkSize);
+        const batch = writeBatch(db);
+        for (const row of chunk) {
+          const docRef = doc(collection(db, 'students'));
+          batch.set(docRef, {
+            name: row.name,
+            collegeRollNo: row.collegeRollNo,
+            universityRollNo: row.universityRollNo,
+            email: row.email,
+            sessionId: targetSession.id,
+            semesterId: targetSemester.id,
+            sessionName: targetSession.name,
+            semesterName: targetSemester.name,
+            department: row.department,
+            createdByUid: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        try {
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, 'students');
+        }
+      }
+
+      setFeedback({
+        kind: 'success',
+        text: `Imported ${parsedRoster.length} student records into ${targetSession.name} · ${targetSemester.name}.`,
+      });
+      setParsedRoster([]);
+      if (excelInputRef.current) excelInputRef.current.value = '';
+    } catch (err: unknown) {
+      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Import failed.' });
+    } finally {
+      setImportingRoster(false);
+    }
+  };
+
+  const handleAddManualStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const targetSession = sessions.find((s) => s.id === importSessionId);
+    const targetSemester = semesters.find((s) => s.id === importSemesterId);
+    if (!targetSession || !targetSemester) {
+      setFeedback({ kind: 'error', text: 'Select a Session and Semester first.' });
+      return;
+    }
+
+    try {
+      const ref = doc(collection(db, 'students'));
+      await setDoc(ref, {
+        name: manualStudent.name.trim().slice(0, LIMITS.STUDENT_NAME_MAX),
+        collegeRollNo: manualStudent.collegeRollNo.trim().slice(0, LIMITS.ROLL_MAX),
+        universityRollNo: manualStudent.universityRollNo.trim().slice(0, LIMITS.ROLL_MAX),
+        email: manualStudent.email.trim().toLowerCase().slice(0, LIMITS.EMAIL_MAX),
+        sessionId: targetSession.id,
+        semesterId: targetSemester.id,
+        sessionName: targetSession.name,
+        semesterName: targetSemester.name,
+        department: manualStudent.department.trim().slice(0, LIMITS.DEPARTMENT_MAX),
+        createdByUid: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setManualStudent({ name: '', collegeRollNo: '', universityRollNo: '', email: '', department: 'Mathematics & PCB' });
+      setShowAddStudent(false);
+      setFeedback({ kind: 'success', text: 'Added student to roster.' });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'students');
+    }
+  };
+
+  // ============================================
+  // SUBMISSION SYNC, STATUS & EXPORT
+  // ============================================
+  const syncSingleSubmissionToDrive = async (sub: AssignmentSubmission) => {
+    if (!hasDriveToken) {
+      throw new Error('Sign in with Google Drive authorization first.');
+    }
+    if (!sub.stagedFileId) {
+      throw new Error('No compressed PDF found in staging vault for this submission.');
+    }
+    const targetSemester = semesters.find((s) => s.id === sub.semesterId);
+    if (!targetSemester) {
+      throw new Error('Target semester no longer exists.');
+    }
+
+    const folderId = targetSemester.driveFolderId || (await provisionSemesterFolder(targetSemester));
+    const cleanRoll = sub.collegeRollNo.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const cleanSubj = sub.subject.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const targetFileName = `${cleanRoll}_${cleanSubj}_${sub.fileName}`.slice(0, LIMITS.FILE_NAME_MAX);
+
+    const driveRes = await uploadStagedToDrive({
+      stagedFileId: sub.stagedFileId,
+      folderId,
+      targetFileName,
+      studentEmail: sub.ownerEmail,
+      existingDriveFileId: sub.driveFileId || undefined,
+    });
+
+    try {
+      await updateDoc(doc(db, 'submissions', sub.id), {
+        driveFileId: driveRes.driveFileId,
+        driveFolderId: folderId,
+        driveWebViewLink: driveRes.driveWebViewLink,
+        driveSyncStatus: 'synced',
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `submissions/${sub.id}`);
+    }
+  };
+
+  const handleSyncAllPending = async () => {
+    const pending = submissions.filter((s) => s.driveSyncStatus === 'pending_drive_sync');
+    if (pending.length === 0) return;
+
+    setSyncingDrive(true);
+    setFeedback(null);
+    let syncedCount = 0;
+    try {
+      for (const sub of pending) {
+        await syncSingleSubmissionToDrive(sub);
+        syncedCount += 1;
+      }
+      setFeedback({
+        kind: 'success',
+        text: `Synced ${syncedCount} ${syncedCount === 1 ? 'document' : 'documents'} to Google Drive with restricted student permissions.`,
+      });
+    } catch (err: unknown) {
+      setFeedback({
+        kind: 'error',
+        text: `Synced ${syncedCount} of ${pending.length} files. Error: ${
+          err instanceof Error ? err.message : 'Drive sync interrupted.'
+        }`,
+      });
+    } finally {
+      setSyncingDrive(false);
+    }
+  };
+
+  const handleExportSubmissionsExcel = async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Submissions');
+    ws.columns = [
+      { header: 'Student Name', key: 'studentName', width: 22 },
+      { header: 'College Roll No', key: 'collegeRollNo', width: 18 },
+      { header: 'University Roll No', key: 'universityRollNo', width: 18 },
+      { header: 'Email', key: 'ownerEmail', width: 28 },
+      { header: 'Session', key: 'sessionName', width: 14 },
+      { header: 'Semester', key: 'semesterName', width: 14 },
+      { header: 'Subject', key: 'subject', width: 24 },
+      { header: 'Professor Name', key: 'professorName', width: 22 },
+      { header: 'Document Type', key: 'documentType', width: 16 },
+      { header: 'File Name', key: 'fileName', width: 26 },
+      { header: 'Original Size (KB)', key: 'origKb', width: 16 },
+      { header: 'Final Size (KB)', key: 'finalKb', width: 16 },
+      { header: 'Drive Sync', key: 'driveSyncStatus', width: 18 },
+      { header: 'Status', key: 'status', width: 14 },
+      { header: 'Drive Link', key: 'driveLink', width: 36 },
+    ];
+    for (const s of filteredSubmissions) {
+      ws.addRow({
+        studentName: s.studentName,
+        collegeRollNo: s.collegeRollNo,
+        universityRollNo: s.universityRollNo,
+        ownerEmail: s.ownerEmail,
+        sessionName: s.sessionName,
+        semesterName: s.semesterName,
+        subject: s.subject,
+        professorName: s.professorName,
+        documentType: s.documentType,
+        fileName: s.fileName,
+        origKb: Number((s.originalSizeBytes / 1024).toFixed(1)),
+        finalKb: Number((s.compressedSizeBytes / 1024).toFixed(1)),
+        driveSyncStatus: s.driveSyncStatus,
+        status: s.status,
+        driveLink: s.driveWebViewLink || 'Pending Sync',
+      });
+    }
+    const buffer = await wb.xlsx.writeBuffer();
+    triggerBlobDownload(
+      new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+      'Maths_PCB_Submissions_Report.xlsx'
+    );
+  };
+
+  const runConfirmed = async () => {
+    if (!confirmState) return;
+    setConfirmBusy(true);
+    try {
+      await confirmState.onConfirm();
+    } catch (err: unknown) {
+      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Action failed.' });
+    } finally {
+      setConfirmBusy(false);
+      setConfirmState(null);
+    }
+  };
+
+  // ============================================
+  // RENDER: ADMIN CREDENTIAL LOGIN / FIRST-RUN CLAIM
+  // ============================================
+  if (authLoading) {
+    return (
+      <div className="max-w-md mx-auto py-16 px-6 text-center text-sm text-slate-600">
+        Checking administrator authentication...
+      </div>
+    );
+  }
+
+  if (!adminToken) {
+    return (
+      <section className="max-w-md mx-auto py-14 px-6">
+        <div className="bg-white border border-slate-200 rounded-xl p-8">
+          <div className="flex items-center gap-2.5 text-slate-900 mb-2">
+            <KeyRound className="w-5 h-5 text-blue-700" />
+            <h1 className="text-xl font-bold tracking-tight">
+              {adminConfigured ? 'Admin Console Sign-In' : 'Claim Administrator Account'}
+            </h1>
+          </div>
+          <p className="text-sm text-slate-600 leading-relaxed mb-6">
+            {adminConfigured
+              ? 'Enter your Administrator ID and password to manage sessions, semesters, Excel student rosters, and Google Drive storage.'
+              : 'Create the initial Administrator ID and password for this portal. For production deployment, set ADMIN_ID and ADMIN_PASSCODE in Settings → Secrets.'}
+          </p>
+
+          {authError && (
+            <div className="mb-4 px-3.5 py-2.5 text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg">
+              {authError}
+            </div>
+          )}
+
+          <form onSubmit={handleAdminAuthSubmit} className="space-y-4">
+            <div>
+              <label htmlFor="admin-id" className="block text-xs font-medium text-slate-700 mb-1.5">
+                Administrator ID
+              </label>
+              <input
+                id="admin-id"
+                type="text"
+                required
+                value={inputAdminId}
+                onChange={(e) => setInputAdminId(e.target.value)}
+                placeholder="e.g. admin_mathspcb"
+                autoComplete="username"
+                className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="admin-password" className="block text-xs font-medium text-slate-700 mb-1.5">
+                Password
+              </label>
+              <input
+                id="admin-password"
+                type="password"
+                required
+                minLength={adminConfigured ? 1 : 8}
+                value={inputPassword}
+                onChange={(e) => setInputPassword(e.target.value)}
+                placeholder={adminConfigured ? 'Enter admin password' : 'Minimum 8 characters'}
+                autoComplete={adminConfigured ? 'current-password' : 'new-password'}
+                className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+              />
+            </div>
+
+            {!adminConfigured && (
+              <div>
+                <label htmlFor="admin-password-confirm" className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Confirm Password
+                </label>
+                <input
+                  id="admin-password-confirm"
+                  type="password"
+                  required
+                  minLength={8}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter password"
+                  autoComplete="new-password"
+                  className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                />
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={authSubmitting}
+              className="w-full h-10 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors disabled:opacity-60 cursor-pointer"
+            >
+              {authSubmitting
+                ? 'Verifying...'
+                : adminConfigured
+                ? 'Sign In to Admin Console'
+                : 'Create Admin Credentials'}
+            </button>
+
+            {envManaged && (
+              <p className="text-xs text-slate-500 text-center">
+                Credentials managed via environment secrets.
+              </p>
+            )}
+          </form>
+
+          <div className="mt-6 pt-5 border-t border-slate-200 space-y-3">
+            <p className="text-xs text-slate-500 text-center">
+              Or sign in using an authorized department Google account ({CENTRAL_DRIVE_EMAIL})
+            </p>
+            {isFirebaseAdmin && user ? (
+              <button
+                type="button"
+                disabled={authSubmitting}
+                onClick={async () => {
+                  setAuthError(null);
+                  setAuthSubmitting(true);
+                  try {
+                    const res = await loginAdminWithGoogle();
+                    onAdminAuthenticated(res.token, res.adminId);
+                  } catch (err: unknown) {
+                    setAuthError(err instanceof Error ? err.message : 'Google admin sign-in failed.');
+                  } finally {
+                    setAuthSubmitting(false);
+                  }
+                }}
+                className="w-full h-10 text-sm font-medium text-slate-900 bg-slate-100 border border-slate-300 rounded-lg hover:bg-slate-200 transition-colors disabled:opacity-60 cursor-pointer"
+              >
+                Continue as {user.email}
+              </button>
+            ) : (
+              <div className="flex justify-center">
+                <GoogleSignInButton
+                  onClick={async () => {
+                    setAuthError(null);
+                    const ok = await onGoogleSignIn();
+                    if (!ok) return;
+                    setAuthSubmitting(true);
+                    try {
+                      const res = await loginAdminWithGoogle();
+                      onAdminAuthenticated(res.token, res.adminId);
+                    } catch (err: unknown) {
+                      setAuthError(err instanceof Error ? err.message : 'Google admin sign-in failed.');
+                    } finally {
+                      setAuthSubmitting(false);
+                    }
+                  }}
+                  disabled={signingIn || authSubmitting}
+                  label="Sign in with Google"
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  // ============================================
+  // RENDER: GOOGLE ADMIN + DRIVE AUTHORIZATION STEP
+  // ============================================
+  if (!isFirebaseAdmin) {
+    return (
+      <section className="max-w-xl mx-auto py-12 px-6">
+        <div className="bg-white border border-slate-200 rounded-xl p-8 space-y-5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-emerald-700 text-xs font-medium">
+              <Lock className="w-4 h-4" />
+              Admin Session Verified ({adminId})
+            </div>
+            <button
+              type="button"
+              onClick={onAdminLogout}
+              className="text-xs text-slate-500 hover:text-slate-900 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Lock Console
+            </button>
+          </div>
+          <h2 className="text-xl font-bold text-slate-900">Connect Authorized Google Account</h2>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            Sign in with <span className="font-mono text-slate-900">{CENTRAL_DRIVE_EMAIL}</span> (or the project administrator Google account) to provision session/semester folders in Google Drive and manage Firestore records.
+          </p>
+          {user && !isFirebaseAdmin && (
+            <div className="px-3.5 py-2.5 text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-lg">
+              Currently signed into Google as <strong>{user.email}</strong>, which is not an authorized administrator Google account. Switch to <strong>{CENTRAL_DRIVE_EMAIL}</strong> below.
+            </div>
+          )}
+          <GoogleSignInButton
+            onClick={onGoogleSignIn}
+            disabled={signingIn}
+            label="Sign in with Google Drive"
+          />
+        </div>
+      </section>
+    );
+  }
+
+  // ============================================
+  // RENDER: FULL ADMIN DASHBOARD
+  // ============================================
+  return (
+    <div className="max-w-7xl mx-auto px-6 py-8 space-y-8">
+      {/* Top Status & Drive Control Bar */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+            <span className="font-semibold text-slate-900 text-sm">Admin Console ({adminId})</span>
+            <span className="text-slate-300">·</span>
+            <span>Google Account: <strong className="text-slate-900">{user?.email}</strong></span>
+            <span className="text-slate-300">·</span>
+            <span className={hasDriveToken ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
+              {hasDriveToken ? 'Google Drive Connected' : 'Drive Token Inactive (Re-sign in to sync)'}
+            </span>
+          </div>
+          <p className="text-xs text-slate-500">
+            Target Drive Storage: <span className="font-mono text-slate-700">{CENTRAL_DRIVE_EMAIL}</span>
+            {driveConfig?.rootFolderId && (
+              <>
+                <span className="mx-2 text-slate-300">·</span>
+                <span>Root Folder: </span>
+                {safeExternalUrl(driveConfig.rootFolderUrl) ? (
+                  <a
+                    href={safeExternalUrl(driveConfig.rootFolderUrl)!}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-blue-700 hover:underline inline-flex items-center gap-1"
+                  >
+                    {driveConfig.rootFolderName}
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                ) : (
+                  <span>{driveConfig.rootFolderName}</span>
+                )}
+              </>
+            )}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {!hasDriveToken ? (
+            <GoogleSignInButton onClick={onGoogleSignIn} disabled={signingIn} label="Authorize Google Drive" />
+          ) : (
+            <>
+              {!driveConfig?.rootFolderId && (
+                <button
+                  type="button"
+                  onClick={handleInitializeDriveRoot}
+                  disabled={syncingDrive}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                >
+                  <FolderPlus className="w-3.5 h-3.5 text-blue-700" />
+                  Initialize Drive Root
+                </button>
+              )}
+              {pendingSyncCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleSyncAllPending}
+                  disabled={syncingDrive}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer whitespace-nowrap disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingDrive ? 'animate-spin' : ''}`} />
+                  Sync {pendingSyncCount} Pending to Drive
+                </button>
+              )}
+            </>
+          )}
+          <button
+            type="button"
+            onClick={onAdminLogout}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Lock Admin
+          </button>
+        </div>
+      </div>
+
+      {user?.email && user.email.toLowerCase() !== CENTRAL_DRIVE_EMAIL && (
+        <div className="px-4 py-3 text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <span>
+            You are currently authenticated with <strong>{user.email}</strong>. To create folders and store PDFs directly inside <strong>{CENTRAL_DRIVE_EMAIL}</strong>&apos;s Google Drive, switch Google accounts.
+          </span>
+          <button
+            type="button"
+            onClick={onGoogleSignIn}
+            className="text-xs font-medium text-amber-950 underline cursor-pointer whitespace-nowrap shrink-0"
+          >
+            Switch Google Account
+          </button>
+        </div>
+      )}
+
+      {feedback && (
+        <div
+          className={`flex items-center justify-between gap-4 px-4 py-3 rounded-lg border text-sm ${
+            feedback.kind === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-red-50 border-red-200 text-red-900'
+          }`}
+        >
+          <span>{feedback.text}</span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="text-current opacity-70 hover:opacity-100 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Segmented Workspace Navigation */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+        <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+          <button
+            type="button"
+            onClick={() => setActiveTab('sessions')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === 'sessions' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Sessions & Semesters ({sessions.length} / {semesters.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('students')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === 'students' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Student Roster ({students.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('submissions')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === 'submissions' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Submissions ({submissions.length})
+          </button>
+        </div>
+
+        <div className="flex items-center gap-4 text-xs text-slate-600 font-mono tabular-nums">
+          <span>Synced: {submissions.filter((s) => s.driveSyncStatus === 'synced').length}</span>
+          <span className="text-slate-300">·</span>
+          <span>Pending Drive: {pendingSyncCount}</span>
+        </div>
+      </div>
+
+      {/* ============================================ */}
+      {/* TAB 1: SESSIONS & SEMESTERS                  */}
+      {/* ============================================ */}
+      {activeTab === 'sessions' && (
+        <div className="space-y-8">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Add Session */}
+            <form onSubmit={handleCreateSession} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+              <h2 className="text-base font-semibold text-slate-900">Add Academic Session</h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="new-session-name">
+                    Session Name *
+                  </label>
+                  <input
+                    id="new-session-name"
+                    type="text"
+                    required
+                    maxLength={LIMITS.SESSION_NAME_MAX}
+                    value={newSessionName}
+                    onChange={(e) => setNewSessionName(e.target.value)}
+                    placeholder="e.g. 2026-2027"
+                    className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="new-session-code">
+                    Short Code *
+                  </label>
+                  <input
+                    id="new-session-code"
+                    type="text"
+                    required
+                    maxLength={LIMITS.SESSION_CODE_MAX}
+                    value={newSessionCode}
+                    onChange={(e) => setNewSessionCode(e.target.value)}
+                    placeholder="e.g. 2026-27"
+                    className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={creatingSession}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer disabled:opacity-60"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {creatingSession ? 'Creating...' : 'Add Session & Drive Folder'}
+              </button>
+            </form>
+
+            {/* Add Semester */}
+            <form onSubmit={handleCreateSemester} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+              <h2 className="text-base font-semibold text-slate-900">Add Semester</h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="new-sem-session">
+                    Parent Session *
+                  </label>
+                  <select
+                    id="new-sem-session"
+                    value={newSemSessionId}
+                    onChange={(e) => setNewSemSessionId(e.target.value)}
+                    required
+                    className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                  >
+                    {sessions.length === 0 && <option value="">Create a session first</option>}
+                    {sessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="new-sem-name">
+                    Semester Name *
+                  </label>
+                  <input
+                    id="new-sem-name"
+                    type="text"
+                    required
+                    maxLength={LIMITS.SEMESTER_NAME_MAX}
+                    value={newSemName}
+                    onChange={(e) => setNewSemName(e.target.value)}
+                    placeholder="e.g. Semester I"
+                    className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={creatingSemester || sessions.length === 0}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer disabled:opacity-60"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                {creatingSemester ? 'Creating...' : 'Add Semester & Drive Subfolder'}
+              </button>
+            </form>
+          </div>
+
+          {/* Sessions & Semesters Ledger */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900">Configured Session & Semester Drive Folders</h3>
+            </div>
+            {semesters.length === 0 && sessions.length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                No academic sessions configured yet. Add a session and semester above.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-600">
+                      <th className="py-2.5 px-4">Session</th>
+                      <th className="py-2.5 px-4">Semester</th>
+                      <th className="py-2.5 px-4">Status</th>
+                      <th className="py-2.5 px-4">Google Drive Folder</th>
+                      <th className="py-2.5 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 text-sm">
+                    {semesters.map((sem) => {
+                      const folderUrl = safeExternalUrl(sem.driveFolderUrl);
+                      return (
+                        <tr key={sem.id} className="hover:bg-slate-50/70">
+                          <td className="py-3 px-4 font-medium text-slate-900">{sem.sessionName}</td>
+                          <td className="py-3 px-4 text-slate-800">{sem.name}</td>
+                          <td className="py-3 px-4 text-xs">
+                            <span className={sem.status === 'active' ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
+                              {sem.status === 'active' ? 'Active' : 'Closed'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-xs">
+                            {sem.driveFolderId ? (
+                              folderUrl ? (
+                                <a
+                                  href={folderUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-blue-700 hover:underline font-mono"
+                                >
+                                  {sem.driveFolderId.slice(0, 14)}...
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              ) : (
+                                <span className="font-mono text-slate-600">{sem.driveFolderId}</span>
+                              )
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={!hasDriveToken}
+                                onClick={async () => {
+                                  try {
+                                    await provisionSemesterFolder(sem);
+                                    setFeedback({ kind: 'success', text: `Created Drive folder for ${sem.sessionName} · ${sem.name}.` });
+                                  } catch (err: unknown) {
+                                    setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Folder creation failed.' });
+                                  }
+                                }}
+                                className="text-blue-700 hover:underline disabled:text-slate-400 cursor-pointer"
+                              >
+                                Provision Drive Folder
+                              </button>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right space-x-3 text-xs">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmState({
+                                  open: true,
+                                  title: `${sem.status === 'active' ? 'Close' : 'Reopen'} Semester?`,
+                                  description: `Change "${sem.sessionName} · ${sem.name}" status to ${
+                                    sem.status === 'active' ? 'closed' : 'active'
+                                  }?`,
+                                  confirmLabel: 'Update Status',
+                                  onConfirm: async () => {
+                                    await updateDoc(doc(db, 'semesters', sem.id), {
+                                      status: sem.status === 'active' ? 'closed' : 'active',
+                                      updatedAt: serverTimestamp(),
+                                    });
+                                  },
+                                })
+                              }
+                              className="text-slate-600 hover:text-slate-900 cursor-pointer"
+                            >
+                              {sem.status === 'active' ? 'Close' : 'Activate'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmState({
+                                  open: true,
+                                  title: 'Delete Semester?',
+                                  description: `Delete "${sem.sessionName} · ${sem.name}" from portal records?`,
+                                  confirmLabel: 'Delete',
+                                  destructive: true,
+                                  onConfirm: async () => {
+                                    await deleteDoc(doc(db, 'semesters', sem.id));
+                                  },
+                                })
+                              }
+                              className="text-red-700 hover:text-red-900 cursor-pointer"
+                            >
+                              Delete
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {sessions
+                      .filter((s) => !semesters.some((sem) => sem.sessionId === s.id))
+                      .map((s) => (
+                        <tr key={s.id} className="bg-slate-50/40 text-xs text-slate-600">
+                          <td className="py-2.5 px-4 font-medium text-slate-900">{s.name}</td>
+                          <td className="py-2.5 px-4 italic">No semesters added yet</td>
+                          <td className="py-2.5 px-4">{s.status}</td>
+                          <td className="py-2.5 px-4 font-mono">{s.driveFolderId || 'Not provisioned'}</td>
+                          <td className="py-2.5 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmState({
+                                  open: true,
+                                  title: 'Delete Session?',
+                                  description: `Delete academic session "${s.name}"?`,
+                                  confirmLabel: 'Delete',
+                                  destructive: true,
+                                  onConfirm: async () => {
+                                    await deleteDoc(doc(db, 'sessions', s.id));
+                                  },
+                                })
+                              }
+                              className="text-red-700 hover:text-red-900 cursor-pointer"
+                            >
+                              Delete Session
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ============================================ */}
+      {/* TAB 2: EXCEL STUDENT ROSTER                  */}
+      {/* ============================================ */}
+      {activeTab === 'students' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">Import Students Data (Excel Sheet)</h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Upload an .xlsx, .xls, or .csv sheet containing Name, College Roll No, University Roll No, Email, and Department.
+                </p>
+              </div>
+              <div className="flex items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleDownloadSampleExcel}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Sample Excel Template
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAddStudent((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 cursor-pointer whitespace-nowrap"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  Add Individual Student
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Target Session *</label>
+                <select
+                  value={importSessionId}
+                  onChange={(e) => setImportSessionId(e.target.value)}
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+                >
+                  {sessions.length === 0 && <option value="">No sessions available</option>}
+                  {sessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Target Semester *</label>
+                <select
+                  value={importSemesterId}
+                  onChange={(e) => setImportSemesterId(e.target.value)}
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg"
+                >
+                  {importSemesters.length === 0 && <option value="">No semesters in session</option>}
+                  {importSemesters.map((sem) => (
+                    <option key={sem.id} value={sem.id}>
+                      {sem.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Excel File (.xlsx / .csv)</label>
+                <label className="flex items-center justify-center gap-2 h-9 px-3 border border-dashed border-slate-300 rounded-lg bg-slate-50 hover:border-blue-600 cursor-pointer text-xs text-slate-700">
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
+                  <span>Choose Spreadsheet</span>
+                  <input
+                    ref={excelInputRef}
+                    type="file"
+                    accept=".xlsx,.csv"
+                    onChange={handleExcelUpload}
+                    className="sr-only"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {showAddStudent && (
+              <form onSubmit={handleAddManualStudent} className="pt-4 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Student Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={manualStudent.name}
+                    onChange={(e) => setManualStudent({ ...manualStudent, name: e.target.value })}
+                    className="w-full h-9 px-2.5 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">College Roll No *</label>
+                  <input
+                    type="text"
+                    required
+                    value={manualStudent.collegeRollNo}
+                    onChange={(e) => setManualStudent({ ...manualStudent, collegeRollNo: e.target.value })}
+                    className="w-full h-9 px-2.5 text-sm font-mono border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">University Roll No *</label>
+                  <input
+                    type="text"
+                    required
+                    value={manualStudent.universityRollNo}
+                    onChange={(e) => setManualStudent({ ...manualStudent, universityRollNo: e.target.value })}
+                    className="w-full h-9 px-2.5 text-sm font-mono border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Email (for auto-match)</label>
+                  <input
+                    type="email"
+                    value={manualStudent.email}
+                    onChange={(e) => setManualStudent({ ...manualStudent, email: e.target.value })}
+                    className="w-full h-9 px-2.5 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="h-9 px-4 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer"
+                >
+                  Save Student
+                </button>
+              </form>
+            )}
+
+            {parsedRoster.length > 0 && (
+              <div className="pt-4 border-t border-slate-200 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-800">
+                    Previewing {parsedRoster.length} parsed students from spreadsheet
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setParsedRoster([])}
+                      className="px-3 py-1.5 text-xs text-slate-600 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleImportParsedRoster}
+                      disabled={importingRoster || !importSessionId || !importSemesterId}
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer disabled:opacity-60"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {importingRoster ? 'Importing...' : `Import ${parsedRoster.length} Students`}
+                    </button>
+                  </div>
+                </div>
+                <div className="max-h-56 overflow-y-auto border border-slate-200 rounded-lg">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 sticky top-0">
+                      <tr>
+                        <th className="py-2 px-3">Name</th>
+                        <th className="py-2 px-3">College Roll No</th>
+                        <th className="py-2 px-3">University Roll No</th>
+                        <th className="py-2 px-3">Email</th>
+                        <th className="py-2 px-3">Department</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {parsedRoster.slice(0, 50).map((r, idx) => (
+                        <tr key={`${r.collegeRollNo}-${idx}`}>
+                          <td className="py-1.5 px-3 font-medium">{r.name}</td>
+                          <td className="py-1.5 px-3 font-mono tabular-nums">{r.collegeRollNo}</td>
+                          <td className="py-1.5 px-3 font-mono tabular-nums">{r.universityRollNo}</td>
+                          <td className="py-1.5 px-3 text-slate-600">{r.email || '—'}</td>
+                          <td className="py-1.5 px-3 text-slate-600">{r.department}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Directory Table */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-slate-900">Enrolled Students Directory</h3>
+              <div className="relative w-full sm:w-72">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="search"
+                  value={studentSearch}
+                  onChange={(e) => setStudentSearch(e.target.value)}
+                  placeholder="Search name, roll no, email..."
+                  className="w-full h-9 pl-9 pr-3 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+            </div>
+            {filteredStudents.length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                No student records found. Upload an Excel sheet above to populate the roster.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-600">
+                      <th className="py-2.5 px-4">Name</th>
+                      <th className="py-2.5 px-4">College Roll No</th>
+                      <th className="py-2.5 px-4">University Roll No</th>
+                      <th className="py-2.5 px-4">Email</th>
+                      <th className="py-2.5 px-4">Session / Semester</th>
+                      <th className="py-2.5 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 text-sm">
+                    {filteredStudents.map((st) => (
+                      <tr key={st.id} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-4 font-medium text-slate-900">{st.name}</td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-xs text-slate-700">{st.collegeRollNo}</td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-xs text-slate-700">{st.universityRollNo}</td>
+                        <td className="py-2.5 px-4 text-xs text-slate-600">{st.email || '—'}</td>
+                        <td className="py-2.5 px-4 text-xs text-slate-600">
+                          {st.sessionName} · {st.semesterName}
+                        </td>
+                        <td className="py-2.5 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmState({
+                                open: true,
+                                title: 'Remove Student Record?',
+                                description: `Delete "${st.name}" (${st.collegeRollNo}) from the student roster?`,
+                                confirmLabel: 'Remove',
+                                destructive: true,
+                                onConfirm: async () => {
+                                  await deleteDoc(doc(db, 'students', st.id));
+                                },
+                              })
+                            }
+                            className="p-1.5 text-slate-500 hover:text-red-700 rounded-md cursor-pointer"
+                            title="Delete student"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ============================================ */}
+      {/* TAB 3: ALL SUBMISSIONS & REPORTS             */}
+      {/* ============================================ */}
+      {activeTab === 'submissions' && (
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="relative w-full sm:w-64">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="search"
+                  value={subSearch}
+                  onChange={(e) => setSubSearch(e.target.value)}
+                  placeholder="Search student, roll, subject..."
+                  className="w-full h-9 pl-9 pr-3 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+
+              <select
+                value={filterSessionId}
+                onChange={(e) => {
+                  setFilterSessionId(e.target.value);
+                  setFilterSemesterId('all');
+                }}
+                className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg"
+              >
+                <option value="all">All Sessions</option>
+                {sessions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filterSemesterId}
+                onChange={(e) => setFilterSemesterId(e.target.value)}
+                className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg"
+              >
+                <option value="all">All Semesters</option>
+                {semesters
+                  .filter((sem) => filterSessionId === 'all' || sem.sessionId === filterSessionId)
+                  .map((sem) => (
+                    <option key={sem.id} value={sem.id}>
+                      {sem.sessionName} · {sem.name}
+                    </option>
+                  ))}
+              </select>
+
+              <select
+                value={filterDriveSync}
+                onChange={(e) => setFilterDriveSync(e.target.value as 'all' | 'synced' | 'pending_drive_sync')}
+                className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg"
+              >
+                <option value="all">All Storage States</option>
+                <option value="synced">Stored in Drive</option>
+                <option value="pending_drive_sync">Pending Drive Sync</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleExportSubmissionsExcel}
+              disabled={filteredSubmissions.length === 0}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export Excel Ledger
+            </button>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            {filteredSubmissions.length === 0 ? (
+              <div className="p-10 text-center text-sm text-slate-500">
+                No matching student submissions found.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-600">
+                      <th className="py-2.5 px-4">Student & Roll Nos</th>
+                      <th className="py-2.5 px-4">Subject & Professor</th>
+                      <th className="py-2.5 px-4">Session / Semester</th>
+                      <th className="py-2.5 px-4 text-right">PDF Size</th>
+                      <th className="py-2.5 px-4">Drive Storage</th>
+                      <th className="py-2.5 px-4">Review Status</th>
+                      <th className="py-2.5 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 text-sm">
+                    {filteredSubmissions.map((sub) => (
+                      <tr key={sub.id} className="hover:bg-slate-50/70">
+                        <td className="py-3 px-4">
+                          <div className="font-medium text-slate-900">{sub.studentName}</div>
+                          <div className="text-xs font-mono tabular-nums text-slate-500">
+                            Col: {sub.collegeRollNo} · Uni: {sub.universityRollNo}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="font-medium text-slate-900">{sub.subject}</div>
+                          <div className="text-xs text-slate-500">
+                            {sub.professorName} · {sub.documentType}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-700">
+                          <div>{sub.sessionName}</div>
+                          <div className="text-slate-500">{sub.semesterName}</div>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-xs">
+                          <div className="text-slate-900">{formatBytes(sub.compressedSizeBytes)}</div>
+                          {sub.wasCompressed && (
+                            <div className="text-slate-400">from {formatBytes(sub.originalSizeBytes)}</div>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-xs">
+                          {sub.driveSyncStatus === 'synced' ? (
+                            <span className="text-emerald-700 font-medium">Synced</span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={!hasDriveToken}
+                              onClick={async () => {
+                                try {
+                                  await syncSingleSubmissionToDrive(sub);
+                                  setFeedback({ kind: 'success', text: `Synced "${sub.fileName}" to Google Drive.` });
+                                } catch (err: unknown) {
+                                  setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Sync failed.' });
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 text-amber-700 hover:text-amber-900 font-medium cursor-pointer disabled:opacity-50"
+                            >
+                              <CloudUpload className="w-3.5 h-3.5" />
+                              Push to Drive
+                            </button>
+                          )}
+                        </td>
+                        <td className="py-3 px-4">
+                          <select
+                            value={sub.status}
+                            onChange={(e) => {
+                              const nextStatus = e.target.value as SubmissionStatus;
+                              setConfirmState({
+                                open: true,
+                                title: 'Update Submission Status?',
+                                description: `Change "${sub.studentName}" (${sub.subject}) status from "${sub.status}" to "${nextStatus}"? Finalized submissions cannot be edited by students.`,
+                                confirmLabel: 'Update Status',
+                                onConfirm: async () => {
+                                  await updateDoc(doc(db, 'submissions', sub.id), {
+                                    status: nextStatus,
+                                    updatedAt: serverTimestamp(),
+                                  });
+                                },
+                              });
+                            }}
+                            className="h-8 px-2 text-xs bg-white border border-slate-300 rounded-md capitalize"
+                          >
+                            <option value="submitted">Submitted</option>
+                            <option value="reviewed">Reviewed</option>
+                            <option value="finalized">Finalized</option>
+                          </select>
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewSubmission(sub)}
+                              title="View PDF"
+                              className="p-1.5 text-slate-600 hover:text-blue-700 hover:bg-blue-50 rounded-md cursor-pointer"
+                            >
+                              <Eye className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmState({
+                                  open: true,
+                                  title: 'Delete Submission?',
+                                  description: `Permanently delete "${sub.fileName}" submitted by ${sub.studentName} from Firestore and Google Drive?`,
+                                  confirmLabel: 'Delete Permanently',
+                                  destructive: true,
+                                  onConfirm: async () => {
+                                    if (sub.driveFileId && hasDriveToken) {
+                                      await deleteDriveFile(sub.driveFileId).catch(() => undefined);
+                                    }
+                                    if (sub.stagedFileId) {
+                                      await deleteVaultFile(sub.stagedFileId, adminToken).catch(() => undefined);
+                                    }
+                                    await deleteDoc(doc(db, 'submissions', sub.id));
+                                  },
+                                })
+                              }
+                              title="Delete submission"
+                              className="p-1.5 text-slate-600 hover:text-red-700 hover:bg-red-50 rounded-md cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <PdfPreviewModal
+        submission={previewSubmission}
+        adminToken={adminToken}
+        onClose={() => setPreviewSubmission(null)}
+      />
+
+      {confirmState && (
+        <ConfirmDialog
+          open={confirmState.open}
+          title={confirmState.title}
+          description={confirmState.description}
+          confirmLabel={confirmState.confirmLabel}
+          destructive={confirmState.destructive}
+          busy={confirmBusy}
+          onConfirm={runConfirmed}
+          onCancel={() => setConfirmState(null)}
+        />
+      )}
+    </div>
+  );
+}
