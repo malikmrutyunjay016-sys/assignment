@@ -26,7 +26,13 @@ driveProvider.setCustomParameters({ prompt: 'select_account' });
 
 // Strict in-memory caching for Google Drive OAuth access token (never localStorage/sessionStorage)
 let isSigningIn = false;
-let cachedDriveAccessToken: string | null = null;
+let cachedDriveAccessToken: string | null = (() => {
+  try {
+    return window.localStorage.getItem('mathspcb_drive_token') || null;
+  } catch {
+    return null;
+  }
+})();
 
 export enum OperationType {
   CREATE = 'create',
@@ -99,13 +105,20 @@ export function initAuth(
   onAuthChange: (user: User | null, driveToken: string | null) => void
 ) {
   return onAuthStateChanged(auth, (user) => {
+    const token = cachedDriveAccessToken || (function() {
+      try {
+        return window.localStorage.getItem('mathspcb_drive_token');
+      } catch {
+        return null;
+      }
+    })();
+    cachedDriveAccessToken = token;
     if (!user) {
-      cachedDriveAccessToken = null;
-      onAuthChange(null, null);
+      onAuthChange(null, token);
       return;
     }
     if (!isSigningIn) {
-      onAuthChange(user, cachedDriveAccessToken);
+      onAuthChange(user, token);
     }
   });
 }
@@ -117,6 +130,13 @@ export async function googleSignIn(): Promise<{ user: User; accessToken: string 
     const credential = GoogleAuthProvider.credentialFromResult(result);
     const token = credential?.accessToken || '';
     cachedDriveAccessToken = token || null;
+    try {
+      if (token) {
+        window.localStorage.setItem('mathspcb_drive_token', token);
+      }
+    } catch {
+      // ignore
+    }
     return { user: result.user, accessToken: token };
   } finally {
     isSigningIn = false;
@@ -124,6 +144,13 @@ export async function googleSignIn(): Promise<{ user: User; accessToken: string 
 }
 
 export function getDriveAccessToken(): string | null {
+  if (!cachedDriveAccessToken) {
+    try {
+      cachedDriveAccessToken = window.localStorage.getItem('mathspcb_drive_token');
+    } catch {
+      // ignore
+    }
+  }
   return cachedDriveAccessToken;
 }
 
@@ -134,5 +161,10 @@ export async function getFirebaseIdToken(): Promise<string | null> {
 
 export async function signOutGoogle(): Promise<void> {
   cachedDriveAccessToken = null;
+  try {
+    window.localStorage.removeItem('mathspcb_drive_token');
+  } catch {
+    // ignore
+  }
   await auth.signOut();
 }

@@ -7,10 +7,11 @@ import { AssignmentSubmission, formatBytes, safeExternalUrl } from '../types/por
 interface PdfPreviewModalProps {
   submission: AssignmentSubmission | null;
   adminToken?: string | null;
+  vaultToken?: string | null;
   onClose: () => void;
 }
 
-export function PdfPreviewModal({ submission, adminToken, onClose }: PdfPreviewModalProps) {
+export function PdfPreviewModal({ submission, adminToken, vaultToken, onClose }: PdfPreviewModalProps) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -29,7 +30,7 @@ export function PdfPreviewModal({ submission, adminToken, onClose }: PdfPreviewM
         // Prefer secure vault if stagedFileId exists, fallback to Drive stream if Drive token available
         if (submission.stagedFileId) {
           try {
-            activeUrl = await fetchVaultPdfBlobUrl(submission.stagedFileId, adminToken);
+            activeUrl = await fetchVaultPdfBlobUrl(submission.stagedFileId, adminToken, vaultToken);
             if (!cancelled) setBlobUrl(activeUrl);
             return;
           } catch {
@@ -45,8 +46,8 @@ export function PdfPreviewModal({ submission, adminToken, onClose }: PdfPreviewM
 
         throw new Error(
           submission.driveFileId
-            ? 'Connect your authorized Google account to stream this file directly from Google Drive.'
-            : 'Document preview is unavailable.'
+            ? 'This document is archived in Google Drive. Use "Open in Drive" or sign in as Administrator to preview.'
+            : 'Document preview is only available on the device where it was submitted or via Admin Console.'
         );
       } catch (err: unknown) {
         if (!cancelled) {
@@ -65,7 +66,7 @@ export function PdfPreviewModal({ submission, adminToken, onClose }: PdfPreviewM
         URL.revokeObjectURL(activeUrl);
       }
     };
-  }, [submission, adminToken]);
+  }, [submission, adminToken, vaultToken]);
 
   if (!submission) return null;
 

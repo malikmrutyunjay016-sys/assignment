@@ -8,6 +8,7 @@ export interface AdminStatusResponse {
 
 export interface ProcessedPdfResponse {
   stagedFileId: string;
+  vaultToken: string;
   fileName: string;
   originalSizeBytes: number;
   compressedSizeBytes: number;
@@ -97,18 +98,15 @@ export async function loginAdminWithGoogle(): Promise<{ token: string; adminId: 
 
 export async function processPdfOnServer(file: File): Promise<ProcessedPdfResponse> {
   const idToken = await getFirebaseIdToken();
-  if (!idToken) {
-    throw new Error('Please sign in with Google before uploading a PDF.');
-  }
+  const headers: Record<string, string> = {};
+  if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
   const formData = new FormData();
   formData.append('file', file);
 
   const res = await fetch('/api/pdfs/process', {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-    },
+    headers,
     body: formData,
   });
 
@@ -118,11 +116,16 @@ export async function processPdfOnServer(file: File): Promise<ProcessedPdfRespon
   return res.json();
 }
 
-export async function fetchVaultPdfBlobUrl(stagedFileId: string, adminToken?: string | null): Promise<string> {
+export async function fetchVaultPdfBlobUrl(
+  stagedFileId: string,
+  adminToken?: string | null,
+  vaultToken?: string | null
+): Promise<string> {
   const idToken = await getFirebaseIdToken();
   const headers: Record<string, string> = {};
   if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
   if (adminToken) headers['X-Admin-Authorization'] = `Bearer ${adminToken}`;
+  if (vaultToken) headers['X-Vault-Token'] = vaultToken;
 
   const res = await fetch(`/api/vault/${encodeURIComponent(stagedFileId)}`, { headers });
   if (!res.ok) {
@@ -132,12 +135,17 @@ export async function fetchVaultPdfBlobUrl(stagedFileId: string, adminToken?: st
   return URL.createObjectURL(blob);
 }
 
-export async function deleteVaultFile(stagedFileId: string, adminToken?: string | null): Promise<void> {
+export async function deleteVaultFile(
+  stagedFileId: string,
+  adminToken?: string | null,
+  vaultToken?: string | null
+): Promise<void> {
   if (!stagedFileId) return;
   const idToken = await getFirebaseIdToken();
   const headers: Record<string, string> = {};
   if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
   if (adminToken) headers['X-Admin-Authorization'] = `Bearer ${adminToken}`;
+  if (vaultToken) headers['X-Vault-Token'] = vaultToken;
 
   await fetch(`/api/vault/${encodeURIComponent(stagedFileId)}`, {
     method: 'DELETE',

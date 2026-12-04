@@ -93,6 +93,18 @@
           "minLength": 2,
           "maxLength": 80
         },
+        "semesterParity": {
+          "type": "string",
+          "enum": ["Odd", "Even"]
+        },
+        "academicLevel": {
+          "type": "string",
+          "enum": ["UG", "PG"]
+        },
+        "ugTrack": {
+          "type": "string",
+          "enum": ["NEP", "AEDP", ""]
+        },
         "status": {
           "type": "string",
           "enum": ["active", "closed"]
@@ -120,7 +132,7 @@
           "format": "date-time"
         }
       },
-      "required": ["sessionId", "sessionName", "name", "status", "driveFolderId", "driveFolderUrl", "createdByUid", "createdAt", "updatedAt"]
+      "required": ["sessionId", "sessionName", "name", "semesterParity", "academicLevel", "status", "driveFolderId", "driveFolderUrl", "createdByUid", "createdAt", "updatedAt"]
     },
     "StudentRosterEntry": {
       "title": "StudentRosterEntry",
@@ -200,7 +212,6 @@
         },
         "ownerEmail": {
           "type": "string",
-          "minLength": 3,
           "maxLength": 256
         },
         "studentName": {
@@ -221,7 +232,19 @@
         "subject": {
           "type": "string",
           "minLength": 2,
-          "maxLength": 120
+          "maxLength": 210
+        },
+        "courseType": {
+          "type": "string",
+          "enum": ["MAJOR", "MINOR", "SEC", "MDC", ""]
+        },
+        "paperCode": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "semesterParity": {
+          "type": "string",
+          "enum": ["Odd", "Even", ""]
         },
         "professorName": {
           "type": "string",
@@ -364,6 +387,99 @@
         }
       },
       "required": ["rootFolderId", "rootFolderName", "rootFolderUrl", "connectedEmail", "updatedByUid", "updatedAt"]
+    },
+    "AcademicPaper": {
+      "title": "AcademicPaper",
+      "description": "Course paper configured by Admin with Major/Minor/SEC/MDC type and Paper Code and Name.",
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "semesterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "semesterName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "semesterParity": {
+          "type": "string",
+          "enum": ["Odd", "Even"]
+        },
+        "academicLevel": {
+          "type": "string",
+          "enum": ["UG", "PG"]
+        },
+        "ugTrack": {
+          "type": "string",
+          "enum": ["NEP", "AEDP", ""]
+        },
+        "courseType": {
+          "type": "string",
+          "enum": ["MAJOR", "MINOR", "SEC", "MDC"]
+        },
+        "paperCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "paperName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "paperCodeAndName": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 210
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "archived"]
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "sessionId",
+        "semesterId",
+        "sessionName",
+        "semesterName",
+        "semesterParity",
+        "courseType",
+        "paperCode",
+        "paperName",
+        "paperCodeAndName",
+        "status",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -378,6 +494,10 @@
     "/semesters/{semesterId}": {
       "schema": { "$ref": "#/entities/AcademicSemester" },
       "description": "Semesters linked to academic sessions and Google Drive folders."
+    },
+    "/papers/{paperId}": {
+      "schema": { "$ref": "#/entities/AcademicPaper" },
+      "description": "Course papers categorized by Major/Minor/SEC/MDC with Paper Code and Name."
     },
     "/students/{studentId}": {
       "schema": { "$ref": "#/entities/StudentRosterEntry" },

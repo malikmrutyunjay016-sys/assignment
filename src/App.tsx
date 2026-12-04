@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import { User } from 'firebase/auth';
 import { AdminPortal } from './components/AdminPortal';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { StudentPortal } from './components/StudentPortal';
 import {
   googleSignIn,
@@ -129,7 +128,13 @@ export default function App() {
                   Sign Out
                 </button>
               ) : (
-                <GoogleSignInButton onClick={handleGoogleSignIn} disabled={signingIn} />
+                <button
+                  type="button"
+                  onClick={() => setRoute('admin')}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Admin Sign-In
+                </button>
               )}
             </div>
           </div>
@@ -151,8 +156,6 @@ export default function App() {
             <StudentPortal
               user={user}
               hasDriveToken={hasDriveToken}
-              signingIn={signingIn}
-              onGoogleSignIn={handleGoogleSignIn}
             />
           )}
 
@@ -221,7 +224,7 @@ export default function App() {
                       04. Restricted Permissions & File Retrieval
                     </h2>
                     <p className="leading-relaxed">
-                      Public link sharing is disabled. Uploaded PDFs in Google Drive grant read access solely to the submitting student&apos;s verified email and the department administrator, and vault retrieval routes verify Firebase identity tokens on every request.
+                      Students can submit and edit assignments directly without creating an account using their unique Submission Receipt ID. Public link sharing is disabled: uploaded PDFs in Google Drive grant read access only to the department administrator (and optionally the student&apos;s email when provided), and vault retrieval routes verify per-file cryptographic tokens or administrator credentials on every request.
                     </p>
                   </div>
                 </div>

@@ -72,6 +72,7 @@ interface AdminTokenPayload {
 
 interface VaultMetadata {
   stagedFileId: string;
+  vaultSecret?: string;
   ownerUid: string;
   ownerEmail: string;
   fileName: string;
@@ -319,9 +320,6 @@ async function startServer() {
   // ============================================
   app.post('/api/pdfs/process', upload.single('file'), async (req: Request, res: Response) => {
     const caller = await verifyFirebaseCaller(req);
-    if (!caller) {
-      return res.status(401).json({ error: 'Please sign in with Google before uploading a PDF.' });
-    }
 
     const file = req.file;
     if (!file) {
@@ -364,10 +362,12 @@ async function startServer() {
         });
       }
 
+      const vaultSecret = crypto.randomBytes(24).toString('hex');
       const meta: VaultMetadata = {
         stagedFileId,
-        ownerUid: caller.uid,
-        ownerEmail: (caller.email || '').toLowerCase(),
+        vaultSecret,
+        ownerUid: caller?.uid || 'student_portal',
+        ownerEmail: (caller?.email || '').toLowerCase(),
         fileName: originalName,
         originalSizeBytes: result.originalBytes,
         compressedSizeBytes: result.compressedBytes,
@@ -379,6 +379,7 @@ async function startServer() {
 
       return res.json({
         stagedFileId,
+        vaultToken: vaultSecret,
         fileName: originalName,
         originalSizeBytes: result.originalBytes,
         compressedSizeBytes: result.compressedBytes,
@@ -411,7 +412,7 @@ async function startServer() {
     }
   });
 
-  // Securely retrieve a staged PDF (strict owner or admin authorization)
+  // Securely retrieve a staged PDF (per-file vault token, Firebase owner, or admin authorization)
   app.get('/api/vault/:stagedFileId', async (req: Request, res: Response) => {
     const { stagedFileId } = req.params;
     if (!SAFE_ID_REGEX.test(stagedFileId)) {
@@ -420,8 +421,11 @@ async function startServer() {
 
     const adminSession = getAdminBearer(req);
     const caller = await verifyFirebaseCaller(req);
-    if (!adminSession && !caller) {
-      return res.status(401).json({ error: 'Authentication required to retrieve document.' });
+    const vaultTokenHeader = req.headers['x-vault-token'];
+    const vaultToken = typeof vaultTokenHeader === 'string' ? vaultTokenHeader.trim() : '';
+
+    if (!adminSession && !caller && !vaultToken) {
+      return res.status(401).json({ error: 'Authorization required to retrieve document.' });
     }
 
     const pdfPath = confinePath(VAULT_DIR, `${stagedFileId}.pdf`);
@@ -432,8 +436,12 @@ async function startServer() {
 
     const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as VaultMetadata;
     const callerEmail = (caller?.email || '').toLowerCase();
+    const hasValidVaultToken = Boolean(
+      vaultToken && meta.vaultSecret && safeCompareStrings(vaultToken, meta.vaultSecret)
+    );
     const isAllowed =
       Boolean(adminSession) ||
+      hasValidVaultToken ||
       (caller && (meta.ownerUid === caller.uid || BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail)));
 
     if (!isAllowed) {
@@ -454,8 +462,11 @@ async function startServer() {
 
     const adminSession = getAdminBearer(req);
     const caller = await verifyFirebaseCaller(req);
-    if (!adminSession && !caller) {
-      return res.status(401).json({ error: 'Authentication required.' });
+    const vaultTokenHeader = req.headers['x-vault-token'];
+    const vaultToken = typeof vaultTokenHeader === 'string' ? vaultTokenHeader.trim() : '';
+
+    if (!adminSession && !caller && !vaultToken) {
+      return res.status(401).json({ error: 'Authorization required.' });
     }
 
     const pdfPath = confinePath(VAULT_DIR, `${stagedFileId}.pdf`);
@@ -466,8 +477,12 @@ async function startServer() {
 
     const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as VaultMetadata;
     const callerEmail = (caller?.email || '').toLowerCase();
+    const hasValidVaultToken = Boolean(
+      vaultToken && meta.vaultSecret && safeCompareStrings(vaultToken, meta.vaultSecret)
+    );
     const isAllowed =
       Boolean(adminSession) ||
+      hasValidVaultToken ||
       (caller && (meta.ownerUid === caller.uid || BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail)));
 
     if (!isAllowed) {
@@ -768,10 +783,13 @@ async function startServer() {
     }
   });
 
-  // Multer error handler
+  // Multer and JSON parse error handler
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (err instanceof multer.MulterError) {
       return res.status(400).json({ error: `Upload error: ${err.message}` });
+    }
+    if (err instanceof SyntaxError && 'body' in err) {
+      return res.status(400).json({ error: 'Invalid JSON request payload.' });
     }
     return next(err);
   });

@@ -41,18 +41,27 @@ import {
 } from '../lib/api';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
+  ACADEMIC_LEVELS,
+  AcademicLevel,
+  AcademicPaper,
   AcademicSemester,
   AcademicSession,
   AssignmentSubmission,
   CENTRAL_DRIVE_EMAIL,
   CENTRAL_DRIVE_ROOT_FOLDER,
+  COURSE_TYPES,
+  CourseType,
   DriveConfiguration,
   formatBytes,
   isBootstrappedAdminEmail,
   LIMITS,
   safeExternalUrl,
+  SEMESTER_PARITIES,
+  SemesterParity,
   StudentRosterEntry,
   SubmissionStatus,
+  UgTrack,
+  UG_TRACKS,
 } from '../types/portal';
 import { ConfirmDialog } from './ConfirmDialog';
 import { GoogleSignInButton } from './GoogleSignInButton';
@@ -69,7 +78,7 @@ interface AdminPortalProps {
   onAdminLogout: () => void;
 }
 
-type AdminTab = 'sessions' | 'students' | 'submissions';
+type AdminTab = 'sessions' | 'papers' | 'students' | 'submissions';
 
 interface ParsedExcelStudent {
   name: string;
@@ -118,6 +127,7 @@ export function AdminPortal({
   const [activeTab, setActiveTab] = useState<AdminTab>('sessions');
   const [sessions, setSessions] = useState<AcademicSession[]>([]);
   const [semesters, setSemesters] = useState<AcademicSemester[]>([]);
+  const [papers, setPapers] = useState<AcademicPaper[]>([]);
   const [students, setStudents] = useState<StudentRosterEntry[]>([]);
   const [submissions, setSubmissions] = useState<AssignmentSubmission[]>([]);
   const [driveConfig, setDriveConfig] = useState<DriveConfiguration | null>(null);
@@ -130,8 +140,23 @@ export function AdminPortal({
 
   const [newSemSessionId, setNewSemSessionId] = useState('');
   const [newSemName, setNewSemName] = useState('');
+  const [newSemParity, setNewSemParity] = useState<SemesterParity>('Odd');
+  const [newSemAcademicLevel, setNewSemAcademicLevel] = useState<AcademicLevel>('UG');
+  const [newSemUgTrack, setNewSemUgTrack] = useState<UgTrack>('NEP');
   const [creatingSemester, setCreatingSemester] = useState(false);
   const [syncingDrive, setSyncingDrive] = useState(false);
+
+  // Course Papers (Major/Minor/SEC/MDC + Paper Code & Name)
+  const [newPaperSessionId, setNewPaperSessionId] = useState('');
+  const [newPaperSemesterId, setNewPaperSemesterId] = useState('');
+  const [newPaperCourseType, setNewPaperCourseType] = useState<CourseType>('MAJOR');
+  const [newPaperCode, setNewPaperCode] = useState('');
+  const [newPaperName, setNewPaperName] = useState('');
+  const [creatingPaper, setCreatingPaper] = useState(false);
+  const [paperSearch, setPaperSearch] = useState('');
+  const [paperFilterSessionId, setPaperFilterSessionId] = useState('all');
+  const [paperFilterParity, setPaperFilterParity] = useState<'all' | SemesterParity>('all');
+  const [paperFilterCourseType, setPaperFilterCourseType] = useState<'all' | CourseType>('all');
 
   // Excel Student Roster import
   const excelInputRef = useRef<HTMLInputElement | null>(null);
@@ -199,6 +224,7 @@ export function AdminPortal({
     if (!adminToken || !isFirebaseAdmin) {
       setSessions([]);
       setSemesters([]);
+      setPapers([]);
       setStudents([]);
       setSubmissions([]);
       setDriveConfig(null);
@@ -223,6 +249,16 @@ export function AdminPortal({
         setSemesters(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'semesters')
+    );
+
+    const unsubPapers = onSnapshot(
+      collection(db, 'papers'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AcademicPaper);
+        list.sort((a, b) => a.paperCodeAndName.localeCompare(b.paperCodeAndName));
+        setPapers(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'papers')
     );
 
     const unsubStudents = onSnapshot(
@@ -264,6 +300,7 @@ export function AdminPortal({
     return () => {
       unsubSessions();
       unsubSemesters();
+      unsubPapers();
       unsubStudents();
       unsubSubmissions();
       unsubDriveCfg();
@@ -275,8 +312,9 @@ export function AdminPortal({
     if (sessions.length > 0) {
       if (!newSemSessionId) setNewSemSessionId(sessions[0].id);
       if (!importSessionId) setImportSessionId(sessions[0].id);
+      if (!newPaperSessionId) setNewPaperSessionId(sessions[0].id);
     }
-  }, [sessions, newSemSessionId, importSessionId]);
+  }, [sessions, newSemSessionId, importSessionId, newPaperSessionId]);
 
   const importSemesters = useMemo(
     () => semesters.filter((s) => s.sessionId === importSessionId),
@@ -290,6 +328,41 @@ export function AdminPortal({
       setImportSemesterId('');
     }
   }, [importSemesters, importSemesterId]);
+
+  const paperFormSemesters = useMemo(
+    () => semesters.filter((s) => s.sessionId === newPaperSessionId),
+    [semesters, newPaperSessionId]
+  );
+
+  useEffect(() => {
+    if (paperFormSemesters.length > 0 && !paperFormSemesters.some((s) => s.id === newPaperSemesterId)) {
+      setNewPaperSemesterId(paperFormSemesters[0].id);
+    } else if (paperFormSemesters.length === 0) {
+      setNewPaperSemesterId('');
+    }
+  }, [paperFormSemesters, newPaperSemesterId]);
+
+  const parentSemesterForForm = useMemo(
+    () => semesters.find((s) => s.id === newPaperSemesterId),
+    [semesters, newPaperSemesterId]
+  );
+
+  const filteredPapers = useMemo(() => {
+    const q = paperSearch.trim().toLowerCase();
+    return papers.filter((p) => {
+      if (paperFilterSessionId !== 'all' && p.sessionId !== paperFilterSessionId) return false;
+      if (paperFilterParity !== 'all' && p.semesterParity !== paperFilterParity) return false;
+      if (paperFilterCourseType !== 'all' && p.courseType !== paperFilterCourseType) return false;
+      if (!q) return true;
+      return (
+        p.paperCode.toLowerCase().includes(q) ||
+        p.paperName.toLowerCase().includes(q) ||
+        p.paperCodeAndName.toLowerCase().includes(q) ||
+        p.sessionName.toLowerCase().includes(q) ||
+        p.semesterName.toLowerCase().includes(q)
+      );
+    });
+  }, [papers, paperSearch, paperFilterSessionId, paperFilterParity, paperFilterCourseType]);
 
   const pendingSyncCount = useMemo(
     () => submissions.filter((s) => s.driveSyncStatus === 'pending_drive_sync').length,
@@ -322,6 +395,8 @@ export function AdminPortal({
         sub.collegeRollNo.toLowerCase().includes(q) ||
         sub.universityRollNo.toLowerCase().includes(q) ||
         sub.subject.toLowerCase().includes(q) ||
+        (sub.courseType || '').toLowerCase().includes(q) ||
+        (sub.paperCode || '').toLowerCase().includes(q) ||
         sub.professorName.toLowerCase().includes(q) ||
         sub.fileName.toLowerCase().includes(q)
       );
@@ -423,7 +498,19 @@ export function AdminPortal({
     const parentSession = sessions.find((s) => s.id === semester.sessionId);
     if (!parentSession) throw new Error('Parent session not found.');
     const sessionFolderId = parentSession.driveFolderId || (await provisionSessionFolder(parentSession));
-    const folder = await ensureDriveFolder(semester.name, sessionFolderId);
+    const termFolderName = semester.semesterParity === 'Even' ? 'Even Semesters' : 'Odd Semesters';
+    const termFolder = await ensureDriveFolder(termFolderName, sessionFolderId);
+    const levelFolderName = semester.academicLevel || 'UG';
+    const levelFolder = await ensureDriveFolder(levelFolderName, termFolder.id);
+
+    let targetParentFolderId = levelFolder.id;
+    const effectiveUgTrack = semester.academicLevel === 'UG' && semester.ugTrack ? semester.ugTrack : '';
+    if (effectiveUgTrack) {
+      const trackFolder = await ensureDriveFolder(effectiveUgTrack, levelFolder.id);
+      targetParentFolderId = trackFolder.id;
+    }
+
+    const folder = await ensureDriveFolder(semester.name, targetParentFolderId);
     try {
       await updateDoc(doc(db, 'semesters', semester.id), {
         driveFolderId: folder.id,
@@ -510,6 +597,8 @@ export function AdminPortal({
       return;
     }
 
+    const effectiveUgTrack = newSemAcademicLevel === 'UG' ? newSemUgTrack : '';
+
     setCreatingSemester(true);
     setFeedback(null);
     try {
@@ -517,7 +606,17 @@ export function AdminPortal({
       let driveFolderUrl = '';
       if (hasDriveToken) {
         const parentDriveId = parentSession.driveFolderId || (await provisionSessionFolder(parentSession));
-        const folder = await ensureDriveFolder(name, parentDriveId);
+        const termFolderName = newSemParity === 'Even' ? 'Even Semesters' : 'Odd Semesters';
+        const termFolder = await ensureDriveFolder(termFolderName, parentDriveId);
+        const levelFolder = await ensureDriveFolder(newSemAcademicLevel, termFolder.id);
+
+        let targetParentId = levelFolder.id;
+        if (effectiveUgTrack) {
+          const trackFolder = await ensureDriveFolder(effectiveUgTrack, levelFolder.id);
+          targetParentId = trackFolder.id;
+        }
+
+        const folder = await ensureDriveFolder(name, targetParentId);
         driveFolderId = folder.id;
         driveFolderUrl = folder.webViewLink;
       }
@@ -528,6 +627,9 @@ export function AdminPortal({
           sessionId: parentSession.id,
           sessionName: parentSession.name,
           name,
+          semesterParity: newSemParity,
+          academicLevel: newSemAcademicLevel,
+          ugTrack: effectiveUgTrack,
           status: 'active',
           driveFolderId,
           driveFolderUrl,
@@ -540,16 +642,105 @@ export function AdminPortal({
       }
 
       setNewSemName('');
+      const trackLabel = effectiveUgTrack ? ` (${effectiveUgTrack})` : '';
       setFeedback({
         kind: 'success',
         text: driveFolderId
-          ? `Created "${name}" under "${parentSession.name}" with a dedicated Google Drive folder.`
-          : `Created "${name}" under "${parentSession.name}".`,
+          ? `Created "${name}" (${newSemParity}, ${newSemAcademicLevel}${trackLabel}) under "${parentSession.name}" with hierarchical Google Drive folders.`
+          : `Created "${name}" (${newSemParity}, ${newSemAcademicLevel}${trackLabel}) under "${parentSession.name}".`,
       });
     } catch (err: unknown) {
       setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Failed to create semester.' });
     } finally {
       setCreatingSemester(false);
+    }
+  };
+
+  // ============================================
+  // COURSE PAPERS (MAJOR / MINOR / SEC / MDC)
+  // ============================================
+  const handleCreatePaper = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const parentSession = sessions.find((s) => s.id === newPaperSessionId);
+    const parentSemester = semesters.find((s) => s.id === newPaperSemesterId);
+    if (!parentSession || !parentSemester) {
+      setFeedback({ kind: 'error', text: 'Select a valid Session and Semester first.' });
+      return;
+    }
+
+    const code = newPaperCode.trim();
+    const title = newPaperName.trim();
+    if (code.length < LIMITS.PAPER_CODE_MIN || code.length > LIMITS.PAPER_CODE_MAX) {
+      setFeedback({ kind: 'error', text: `Paper code must be 1–${LIMITS.PAPER_CODE_MAX} characters.` });
+      return;
+    }
+    if (title.length < LIMITS.PAPER_NAME_MIN || title.length > LIMITS.PAPER_NAME_MAX) {
+      setFeedback({ kind: 'error', text: `Paper name must be 2–${LIMITS.PAPER_NAME_MAX} characters.` });
+      return;
+    }
+
+    const isPg = parentSemester.academicLevel === 'PG';
+    const paperCourseType = isPg ? '' : newPaperCourseType;
+    const paperCodeAndName = `${code} — ${title}`.slice(0, LIMITS.PAPER_COMBINED_MAX);
+    const semesterParity: SemesterParity = parentSemester.semesterParity === 'Even' ? 'Even' : 'Odd';
+
+    setCreatingPaper(true);
+    setFeedback(null);
+    try {
+      let driveFolderId = '';
+      let driveFolderUrl = '';
+      if (hasDriveToken) {
+        const semesterFolderId = parentSemester.driveFolderId || (await provisionSemesterFolder(parentSemester));
+        let targetParentId = semesterFolderId;
+        if (!isPg) {
+          const categoryFolder = await ensureDriveFolder(newPaperCourseType, semesterFolderId);
+          targetParentId = categoryFolder.id;
+        }
+        const paperFolderName = `(${code}, ${title})`;
+        const paperFolder = await ensureDriveFolder(paperFolderName, targetParentId);
+        driveFolderId = paperFolder.id;
+        driveFolderUrl = paperFolder.webViewLink;
+      }
+
+      const ref = doc(collection(db, 'papers'));
+      try {
+        await setDoc(ref, {
+          sessionId: parentSession.id,
+          semesterId: parentSemester.id,
+          sessionName: parentSession.name,
+          semesterName: parentSemester.name,
+          semesterParity,
+          academicLevel: parentSemester.academicLevel || 'UG',
+          ugTrack: parentSemester.ugTrack || '',
+          courseType: paperCourseType,
+          paperCode: code,
+          paperName: title,
+          paperCodeAndName,
+          driveFolderId,
+          driveFolderUrl,
+          status: 'active',
+          createdByUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `papers/${ref.id}`);
+      }
+      setNewPaperCode('');
+      setNewPaperName('');
+      setFeedback({
+        kind: 'success',
+        text: driveFolderId
+          ? isPg
+            ? `Added PG paper "${paperCodeAndName}" with Google Drive folder (${code}, ${title}).`
+            : `Added ${newPaperCourseType} paper "${paperCodeAndName}" with Google Drive folder (${newPaperCourseType} / (${code}, ${title})).`
+          : `Added paper "${paperCodeAndName}" for ${parentSession.name} · ${parentSemester.name} (${semesterParity}).`,
+      });
+    } catch (err: unknown) {
+      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Failed to add paper.' });
+    } finally {
+      setCreatingPaper(false);
     }
   };
 
@@ -660,8 +851,16 @@ export function AdminPortal({
               const hdr = headers[i];
               if (!hdr) continue;
               const cellVal = vals[i];
-              if (cellVal && typeof cellVal === 'object' && 'text' in cellVal) {
-                record[hdr] = String((cellVal as { text: unknown }).text ?? '');
+              if (cellVal && typeof cellVal === 'object') {
+                if ('richText' in cellVal && Array.isArray((cellVal as { richText: Array<{ text?: string }> }).richText)) {
+                  record[hdr] = (cellVal as { richText: Array<{ text?: string }> }).richText.map((r) => r.text ?? '').join('');
+                } else if ('result' in cellVal) {
+                  record[hdr] = String((cellVal as { result: unknown }).result ?? '');
+                } else if ('text' in cellVal) {
+                  record[hdr] = String((cellVal as { text: unknown }).text ?? '');
+                } else {
+                  record[hdr] = String(cellVal);
+                }
               } else {
                 record[hdr] = cellVal ?? '';
               }
@@ -778,18 +977,26 @@ export function AdminPortal({
       return;
     }
 
+    const name = manualStudent.name.trim().slice(0, LIMITS.STUDENT_NAME_MAX);
+    const collegeRollNo = manualStudent.collegeRollNo.trim().slice(0, LIMITS.ROLL_MAX);
+    const universityRollNo = manualStudent.universityRollNo.trim().slice(0, LIMITS.ROLL_MAX);
+    if (!name || !collegeRollNo || !universityRollNo) {
+      setFeedback({ kind: 'error', text: 'Name, College Roll No, and University Roll No are required.' });
+      return;
+    }
+
+    const ref = doc(collection(db, 'students'));
     try {
-      const ref = doc(collection(db, 'students'));
       await setDoc(ref, {
-        name: manualStudent.name.trim().slice(0, LIMITS.STUDENT_NAME_MAX),
-        collegeRollNo: manualStudent.collegeRollNo.trim().slice(0, LIMITS.ROLL_MAX),
-        universityRollNo: manualStudent.universityRollNo.trim().slice(0, LIMITS.ROLL_MAX),
+        name,
+        collegeRollNo,
+        universityRollNo,
         email: manualStudent.email.trim().toLowerCase().slice(0, LIMITS.EMAIL_MAX),
         sessionId: targetSession.id,
         semesterId: targetSemester.id,
         sessionName: targetSession.name,
         semesterName: targetSemester.name,
-        department: manualStudent.department.trim().slice(0, LIMITS.DEPARTMENT_MAX),
+        department: (manualStudent.department.trim() || 'Mathematics & PCB').slice(0, LIMITS.DEPARTMENT_MAX),
         createdByUid: user.uid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -798,7 +1005,7 @@ export function AdminPortal({
       setShowAddStudent(false);
       setFeedback({ kind: 'success', text: 'Added student to roster.' });
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'students');
+      handleFirestoreError(err, OperationType.CREATE, `students/${ref.id}`);
     }
   };
 
@@ -817,7 +1024,21 @@ export function AdminPortal({
       throw new Error('Target semester no longer exists.');
     }
 
-    const folderId = targetSemester.driveFolderId || (await provisionSemesterFolder(targetSemester));
+    const semesterFolderId = targetSemester.driveFolderId || (await provisionSemesterFolder(targetSemester));
+    const isPg = targetSemester.academicLevel === 'PG';
+    let targetParentFolderId = semesterFolderId;
+    if (!isPg) {
+      const courseCategory = sub.courseType || 'MAJOR';
+      const categoryFolder = await ensureDriveFolder(courseCategory, semesterFolderId);
+      targetParentFolderId = categoryFolder.id;
+    }
+
+    const pCode = sub.paperCode || 'PAPER';
+    const pName = sub.subject || 'Subject';
+    const paperFolderName = `(${pCode}, ${pName})`;
+    const paperFolder = await ensureDriveFolder(paperFolderName, targetParentFolderId);
+    const folderId = paperFolder.id;
+
     const cleanRoll = sub.collegeRollNo.replace(/[^a-zA-Z0-9_-]/g, '_');
     const cleanSubj = sub.subject.replace(/[^a-zA-Z0-9_-]/g, '_');
     const targetFileName = `${cleanRoll}_${cleanSubj}_${sub.fileName}`.slice(0, LIMITS.FILE_NAME_MAX);
@@ -827,7 +1048,7 @@ export function AdminPortal({
       folderId,
       targetFileName,
       studentEmail: sub.ownerEmail,
-      existingDriveFileId: sub.driveFileId || undefined,
+      existingDriveFileId: sub.driveFileId && sub.driveFolderId === folderId ? sub.driveFileId : undefined,
     });
 
     try {
@@ -881,7 +1102,10 @@ export function AdminPortal({
       { header: 'Email', key: 'ownerEmail', width: 28 },
       { header: 'Session', key: 'sessionName', width: 14 },
       { header: 'Semester', key: 'semesterName', width: 14 },
-      { header: 'Subject', key: 'subject', width: 24 },
+      { header: 'Semester Term', key: 'semesterParity', width: 12 },
+      { header: 'Category', key: 'courseType', width: 12 },
+      { header: 'Paper Code', key: 'paperCode', width: 16 },
+      { header: 'Subject / Paper', key: 'subject', width: 28 },
       { header: 'Professor Name', key: 'professorName', width: 22 },
       { header: 'Document Type', key: 'documentType', width: 16 },
       { header: 'File Name', key: 'fileName', width: 26 },
@@ -899,6 +1123,9 @@ export function AdminPortal({
         ownerEmail: s.ownerEmail,
         sessionName: s.sessionName,
         semesterName: s.semesterName,
+        semesterParity: s.semesterParity || '',
+        courseType: s.courseType || '',
+        paperCode: s.paperCode || '',
         subject: s.subject,
         professorName: s.professorName,
         documentType: s.documentType,
@@ -1244,7 +1471,7 @@ export function AdminPortal({
 
       {/* Segmented Workspace Navigation */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
-        <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
           <button
             type="button"
             onClick={() => setActiveTab('sessions')}
@@ -1253,6 +1480,15 @@ export function AdminPortal({
             }`}
           >
             Sessions & Semesters ({sessions.length} / {semesters.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('papers')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === 'papers' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Papers & Courses ({papers.length})
           </button>
           <button
             type="button"
@@ -1334,11 +1570,11 @@ export function AdminPortal({
 
             {/* Add Semester */}
             <form onSubmit={handleCreateSemester} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-              <h2 className="text-base font-semibold text-slate-900">Add Semester</h2>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <h2 className="text-base font-semibold text-slate-900">Add Semester (Session → Odd/Even → UG/PG [NEP/AEDP] → Semester)</h2>
+              <div className={`grid grid-cols-1 sm:grid-cols-2 ${newSemAcademicLevel === 'UG' ? 'lg:grid-cols-5' : 'lg:grid-cols-4'} gap-4`}>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="new-sem-session">
-                    Parent Session *
+                    1. Academic Session *
                   </label>
                   <select
                     id="new-sem-session"
@@ -1355,9 +1591,72 @@ export function AdminPortal({
                     ))}
                   </select>
                 </div>
+
+                <div>
+                  <span className="block text-xs font-medium text-slate-700 mb-1">2. Odd / Even Term *</span>
+                  <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg h-9">
+                    {SEMESTER_PARITIES.map((parity) => (
+                      <button
+                        key={parity}
+                        type="button"
+                        onClick={() => setNewSemParity(parity)}
+                        className={`text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                          newSemParity === parity
+                            ? 'bg-white text-slate-900 shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {parity}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="block text-xs font-medium text-slate-700 mb-1">3. Academic Level *</span>
+                  <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg h-9">
+                    {ACADEMIC_LEVELS.map((level) => (
+                      <button
+                        key={level}
+                        type="button"
+                        onClick={() => setNewSemAcademicLevel(level)}
+                        className={`text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                          newSemAcademicLevel === level
+                            ? 'bg-white text-slate-900 shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {level}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {newSemAcademicLevel === 'UG' && (
+                  <div>
+                    <span className="block text-xs font-medium text-slate-700 mb-1">4. UG Track *</span>
+                    <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg h-9">
+                      {UG_TRACKS.map((track) => (
+                        <button
+                          key={track}
+                          type="button"
+                          onClick={() => setNewSemUgTrack(track)}
+                          className={`text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                            newSemUgTrack === track
+                              ? 'bg-white text-slate-900 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {track}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="new-sem-name">
-                    Semester Name *
+                    {newSemAcademicLevel === 'UG' ? '5. Semester Name *' : '4. Semester Name *'}
                   </label>
                   <input
                     id="new-sem-name"
@@ -1377,7 +1676,7 @@ export function AdminPortal({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer disabled:opacity-60"
               >
                 <FolderPlus className="w-3.5 h-3.5" />
-                {creatingSemester ? 'Creating...' : 'Add Semester & Drive Subfolder'}
+                {creatingSemester ? 'Creating...' : 'Add Semester & Hierarchical Drive Folders'}
               </button>
             </form>
           </div>
@@ -1398,6 +1697,8 @@ export function AdminPortal({
                     <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-600">
                       <th className="py-2.5 px-4">Session</th>
                       <th className="py-2.5 px-4">Semester</th>
+                      <th className="py-2.5 px-4">Odd / Even</th>
+                      <th className="py-2.5 px-4">Academic Level</th>
                       <th className="py-2.5 px-4">Status</th>
                       <th className="py-2.5 px-4">Google Drive Folder</th>
                       <th className="py-2.5 px-4 text-right">Actions</th>
@@ -1410,6 +1711,35 @@ export function AdminPortal({
                         <tr key={sem.id} className="hover:bg-slate-50/70">
                           <td className="py-3 px-4 font-medium text-slate-900">{sem.sessionName}</td>
                           <td className="py-3 px-4 text-slate-800">{sem.name}</td>
+                          <td className="py-3 px-4 text-xs">
+                            <select
+                              aria-label={`Semester term for ${sem.name}`}
+                              value={sem.semesterParity || ''}
+                              onChange={async (e) => {
+                                const nextParity = e.target.value as SemesterParity;
+                                if (!nextParity) return;
+                                try {
+                                  await updateDoc(doc(db, 'semesters', sem.id), {
+                                    semesterParity: nextParity,
+                                    updatedAt: serverTimestamp(),
+                                  });
+                                } catch (err) {
+                                  handleFirestoreError(err, OperationType.UPDATE, `semesters/${sem.id}`);
+                                }
+                              }}
+                              className="h-7 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-800"
+                            >
+                              {!sem.semesterParity && <option value="">Unset</option>}
+                              <option value="Odd">Odd Semester</option>
+                              <option value="Even">Even Semester</option>
+                            </select>
+                          </td>
+                          <td className="py-3 px-4 text-xs font-medium text-slate-800">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-800">
+                              {sem.academicLevel || 'UG'}
+                              {sem.academicLevel === 'UG' && sem.ugTrack ? ` (${sem.ugTrack})` : ''}
+                            </span>
+                          </td>
                           <td className="py-3 px-4 text-xs">
                             <span className={sem.status === 'active' ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
                               {sem.status === 'active' ? 'Active' : 'Closed'}
@@ -1460,10 +1790,14 @@ export function AdminPortal({
                                   }?`,
                                   confirmLabel: 'Update Status',
                                   onConfirm: async () => {
-                                    await updateDoc(doc(db, 'semesters', sem.id), {
-                                      status: sem.status === 'active' ? 'closed' : 'active',
-                                      updatedAt: serverTimestamp(),
-                                    });
+                                    try {
+                                      await updateDoc(doc(db, 'semesters', sem.id), {
+                                        status: sem.status === 'active' ? 'closed' : 'active',
+                                        updatedAt: serverTimestamp(),
+                                      });
+                                    } catch (err) {
+                                      handleFirestoreError(err, OperationType.UPDATE, `semesters/${sem.id}`);
+                                    }
                                   },
                                 })
                               }
@@ -1481,7 +1815,11 @@ export function AdminPortal({
                                   confirmLabel: 'Delete',
                                   destructive: true,
                                   onConfirm: async () => {
-                                    await deleteDoc(doc(db, 'semesters', sem.id));
+                                    try {
+                                      await deleteDoc(doc(db, 'semesters', sem.id));
+                                    } catch (err) {
+                                      handleFirestoreError(err, OperationType.DELETE, `semesters/${sem.id}`);
+                                    }
                                   },
                                 })
                               }
@@ -1499,6 +1837,7 @@ export function AdminPortal({
                         <tr key={s.id} className="bg-slate-50/40 text-xs text-slate-600">
                           <td className="py-2.5 px-4 font-medium text-slate-900">{s.name}</td>
                           <td className="py-2.5 px-4 italic">No semesters added yet</td>
+                          <td className="py-2.5 px-4">—</td>
                           <td className="py-2.5 px-4">{s.status}</td>
                           <td className="py-2.5 px-4 font-mono">{s.driveFolderId || 'Not provisioned'}</td>
                           <td className="py-2.5 px-4 text-right">
@@ -1512,7 +1851,11 @@ export function AdminPortal({
                                   confirmLabel: 'Delete',
                                   destructive: true,
                                   onConfirm: async () => {
-                                    await deleteDoc(doc(db, 'sessions', s.id));
+                                    try {
+                                      await deleteDoc(doc(db, 'sessions', s.id));
+                                    } catch (err) {
+                                      handleFirestoreError(err, OperationType.DELETE, `sessions/${s.id}`);
+                                    }
                                   },
                                 })
                               }
@@ -1523,6 +1866,281 @@ export function AdminPortal({
                           </td>
                         </tr>
                       ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ============================================ */}
+      {/* TAB 2: COURSE PAPERS (MAJOR/MINOR/SEC/MDC)   */}
+      {/* ============================================ */}
+      {activeTab === 'papers' && (
+        <div className="space-y-6">
+          <form onSubmit={handleCreatePaper} className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">Add Paper Code & Name</h2>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Assign MAJOR, MINOR, SEC, or MDC papers to any Session and Odd/Even Semester for student submissions.
+              </p>
+            </div>
+
+            <div className={`grid grid-cols-1 ${parentSemesterForForm?.academicLevel === 'PG' ? 'md:grid-cols-2' : 'md:grid-cols-3'} gap-4`}>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="paper-session">
+                  Session *
+                </label>
+                <select
+                  id="paper-session"
+                  value={newPaperSessionId}
+                  onChange={(e) => setNewPaperSessionId(e.target.value)}
+                  required
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                >
+                  {sessions.length === 0 && <option value="">Create a session first</option>}
+                  {sessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="paper-semester">
+                  Semester (Odd / Even) *
+                </label>
+                <select
+                  id="paper-semester"
+                  value={newPaperSemesterId}
+                  onChange={(e) => setNewPaperSemesterId(e.target.value)}
+                  required
+                  disabled={paperFormSemesters.length === 0}
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700 disabled:bg-slate-50"
+                >
+                  {paperFormSemesters.length === 0 && <option value="">Add a semester first</option>}
+                  {paperFormSemesters.map((sem) => (
+                    <option key={sem.id} value={sem.id}>
+                      {sem.name} ({sem.semesterParity || 'Odd'} · {sem.academicLevel || 'UG'}{sem.ugTrack ? ` - ${sem.ugTrack}` : ''})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {parentSemesterForForm?.academicLevel !== 'PG' && (
+                <div>
+                  <span className="block text-xs font-medium text-slate-700 mb-1">Course Category *</span>
+                  <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-lg h-9">
+                    {COURSE_TYPES.map((ct) => (
+                      <button
+                        key={ct}
+                        type="button"
+                        onClick={() => setNewPaperCourseType(ct)}
+                        className={`text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                          newPaperCourseType === ct
+                            ? 'bg-white text-slate-900 shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {ct}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="paper-code">
+                  Paper Code *
+                </label>
+                <input
+                  id="paper-code"
+                  type="text"
+                  required
+                  maxLength={LIMITS.PAPER_CODE_MAX}
+                  value={newPaperCode}
+                  onChange={(e) => setNewPaperCode(e.target.value)}
+                  placeholder="e.g. MATH-MJ-101"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="paper-name">
+                  Paper Name *
+                </label>
+                <input
+                  id="paper-name"
+                  type="text"
+                  required
+                  maxLength={LIMITS.PAPER_NAME_MAX}
+                  value={newPaperName}
+                  onChange={(e) => setNewPaperName(e.target.value)}
+                  placeholder="e.g. Calculus & Real Analysis"
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <button
+                  type="submit"
+                  disabled={creatingPaper || paperFormSemesters.length === 0}
+                  className="inline-flex items-center gap-1.5 h-9 px-4 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {creatingPaper ? 'Saving...' : 'Add Paper'}
+                </button>
+                {(newPaperCode.trim() || newPaperName.trim()) && (
+                  <span className="text-xs text-slate-500 truncate" title={`${newPaperCode.trim()} — ${newPaperName.trim()}`}>
+                    {newPaperCode.trim() || 'CODE'} — {newPaperName.trim() || 'Paper Name'}
+                  </span>
+                )}
+              </div>
+            </div>
+          </form>
+
+          {/* Papers Directory Table */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-slate-900">Configured Papers ({filteredPapers.length})</h3>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="relative w-full sm:w-56">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="search"
+                    value={paperSearch}
+                    onChange={(e) => setPaperSearch(e.target.value)}
+                    placeholder="Search code or paper name..."
+                    className="w-full h-8 pl-9 pr-3 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <select
+                  value={paperFilterSessionId}
+                  onChange={(e) => setPaperFilterSessionId(e.target.value)}
+                  className="h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
+                >
+                  <option value="all">All Sessions</option>
+                  {sessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={paperFilterParity}
+                  onChange={(e) => setPaperFilterParity(e.target.value as 'all' | SemesterParity)}
+                  className="h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
+                >
+                  <option value="all">Odd & Even</option>
+                  <option value="Odd">Odd Semester</option>
+                  <option value="Even">Even Semester</option>
+                </select>
+                <select
+                  value={paperFilterCourseType}
+                  onChange={(e) => setPaperFilterCourseType(e.target.value as 'all' | CourseType)}
+                  className="h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-lg"
+                >
+                  <option value="all">All Categories</option>
+                  {COURSE_TYPES.map((ct) => (
+                    <option key={ct} value={ct}>
+                      {ct}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {filteredPapers.length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                No papers configured matching these filters. Add a paper code and name above.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-600">
+                      <th className="py-2.5 px-4">Paper Code & Name</th>
+                      <th className="py-2.5 px-4">Category</th>
+                      <th className="py-2.5 px-4">Session & Semester</th>
+                      <th className="py-2.5 px-4">Status</th>
+                      <th className="py-2.5 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 text-sm">
+                    {filteredPapers.map((p) => (
+                      <tr key={p.id} className="hover:bg-slate-50/70">
+                        <td className="py-3 px-4">
+                          <span className="font-mono font-medium text-slate-900">{p.paperCode}</span>
+                          <span className="mx-2 text-slate-300">—</span>
+                          <span className="text-slate-800">{p.paperName}</span>
+                        </td>
+                        <td className="py-3 px-4 text-xs font-semibold tracking-wide text-blue-800">
+                          {p.courseType}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-700">
+                          {p.sessionName} · {p.semesterName} · {p.semesterParity}
+                        </td>
+                        <td className="py-3 px-4 text-xs">
+                          <span className={p.status === 'active' ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
+                            {p.status === 'active' ? 'Active' : 'Archived'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-right space-x-3 text-xs">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmState({
+                                open: true,
+                                title: `${p.status === 'active' ? 'Archive' : 'Activate'} Paper?`,
+                                description: `Change "${p.paperCodeAndName}" (${p.courseType}) status to ${
+                                  p.status === 'active' ? 'archived' : 'active'
+                                }?`,
+                                confirmLabel: 'Update Status',
+                                onConfirm: async () => {
+                                  try {
+                                    await updateDoc(doc(db, 'papers', p.id), {
+                                      status: p.status === 'active' ? 'archived' : 'active',
+                                      updatedAt: serverTimestamp(),
+                                    });
+                                  } catch (err) {
+                                    handleFirestoreError(err, OperationType.UPDATE, `papers/${p.id}`);
+                                  }
+                                },
+                              })
+                            }
+                            className="text-slate-600 hover:text-slate-900 cursor-pointer"
+                          >
+                            {p.status === 'active' ? 'Archive' : 'Activate'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmState({
+                                open: true,
+                                title: 'Delete Paper?',
+                                description: `Permanently delete "${p.paperCodeAndName}" (${p.courseType})?`,
+                                confirmLabel: 'Delete',
+                                destructive: true,
+                                onConfirm: async () => {
+                                  try {
+                                    await deleteDoc(doc(db, 'papers', p.id));
+                                  } catch (err) {
+                                    handleFirestoreError(err, OperationType.DELETE, `papers/${p.id}`);
+                                  }
+                                },
+                              })
+                            }
+                            className="text-red-700 hover:text-red-900 cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>
@@ -1590,7 +2208,7 @@ export function AdminPortal({
                   {importSemesters.length === 0 && <option value="">No semesters in session</option>}
                   {importSemesters.map((sem) => (
                     <option key={sem.id} value={sem.id}>
-                      {sem.name}
+                      {sem.name} {sem.semesterParity ? `(${sem.semesterParity})` : ''}
                     </option>
                   ))}
                 </select>
@@ -1767,7 +2385,11 @@ export function AdminPortal({
                                 confirmLabel: 'Remove',
                                 destructive: true,
                                 onConfirm: async () => {
-                                  await deleteDoc(doc(db, 'students', st.id));
+                                  try {
+                                    await deleteDoc(doc(db, 'students', st.id));
+                                  } catch (err) {
+                                    handleFirestoreError(err, OperationType.DELETE, `students/${st.id}`);
+                                  }
                                 },
                               })
                             }
@@ -1831,7 +2453,7 @@ export function AdminPortal({
                   .filter((sem) => filterSessionId === 'all' || sem.sessionId === filterSessionId)
                   .map((sem) => (
                     <option key={sem.id} value={sem.id}>
-                      {sem.sessionName} · {sem.name}
+                      {sem.sessionName} · {sem.name} {sem.semesterParity ? `(${sem.semesterParity})` : ''}
                     </option>
                   ))}
               </select>
@@ -1889,12 +2511,16 @@ export function AdminPortal({
                         <td className="py-3 px-4">
                           <div className="font-medium text-slate-900">{sub.subject}</div>
                           <div className="text-xs text-slate-500">
+                            {sub.courseType ? `${sub.courseType} · ` : ''}
                             {sub.professorName} · {sub.documentType}
                           </div>
                         </td>
                         <td className="py-3 px-4 text-xs text-slate-700">
                           <div>{sub.sessionName}</div>
-                          <div className="text-slate-500">{sub.semesterName}</div>
+                          <div className="text-slate-500">
+                            {sub.semesterName}
+                            {sub.semesterParity ? ` (${sub.semesterParity})` : ''}
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-xs">
                           <div className="text-slate-900">{formatBytes(sub.compressedSizeBytes)}</div>
@@ -1935,10 +2561,14 @@ export function AdminPortal({
                                 description: `Change "${sub.studentName}" (${sub.subject}) status from "${sub.status}" to "${nextStatus}"? Finalized submissions cannot be edited by students.`,
                                 confirmLabel: 'Update Status',
                                 onConfirm: async () => {
-                                  await updateDoc(doc(db, 'submissions', sub.id), {
-                                    status: nextStatus,
-                                    updatedAt: serverTimestamp(),
-                                  });
+                                  try {
+                                    await updateDoc(doc(db, 'submissions', sub.id), {
+                                      status: nextStatus,
+                                      updatedAt: serverTimestamp(),
+                                    });
+                                  } catch (err) {
+                                    handleFirestoreError(err, OperationType.UPDATE, `submissions/${sub.id}`);
+                                  }
                                 },
                               });
                             }}
@@ -1975,7 +2605,11 @@ export function AdminPortal({
                                     if (sub.stagedFileId) {
                                       await deleteVaultFile(sub.stagedFileId, adminToken).catch(() => undefined);
                                     }
-                                    await deleteDoc(doc(db, 'submissions', sub.id));
+                                    try {
+                                      await deleteDoc(doc(db, 'submissions', sub.id));
+                                    } catch (err) {
+                                      handleFirestoreError(err, OperationType.DELETE, `submissions/${sub.id}`);
+                                    }
                                   },
                                 })
                               }

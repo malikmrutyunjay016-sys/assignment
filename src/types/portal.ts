@@ -23,7 +23,13 @@ export const LIMITS = {
   EMAIL_MAX: 256,
   DEPARTMENT_MAX: 100,
   SUBJECT_MIN: 2,
-  SUBJECT_MAX: 120,
+  SUBJECT_MAX: 210,
+  PAPER_CODE_MIN: 1,
+  PAPER_CODE_MAX: 40,
+  PAPER_NAME_MIN: 2,
+  PAPER_NAME_MAX: 160,
+  PAPER_COMBINED_MIN: 3,
+  PAPER_COMBINED_MAX: 210,
   PROFESSOR_MIN: 2,
   PROFESSOR_MAX: 120,
   FILE_NAME_MAX: 200,
@@ -33,6 +39,13 @@ export const LIMITS = {
 export type DocumentType = 'Assignment' | 'Lab Report' | 'Project Report' | 'Term Paper';
 export type SubmissionStatus = 'submitted' | 'reviewed' | 'finalized';
 export type DriveSyncStatus = 'synced' | 'pending_drive_sync';
+export type SemesterParity = 'Odd' | 'Even';
+export type CourseType = 'MAJOR' | 'MINOR' | 'SEC' | 'MDC';
+export type AcademicLevel = 'UG' | 'PG';
+
+export const SEMESTER_PARITIES: SemesterParity[] = ['Odd', 'Even'];
+export const COURSE_TYPES: CourseType[] = ['MAJOR', 'MINOR', 'SEC', 'MDC'];
+export const ACADEMIC_LEVELS: AcademicLevel[] = ['UG', 'PG'];
 
 export interface AcademicSession {
   id: string;
@@ -46,14 +59,41 @@ export interface AcademicSession {
   updatedAt: unknown;
 }
 
+export type UgTrack = 'NEP' | 'AEDP';
+export const UG_TRACKS: UgTrack[] = ['NEP', 'AEDP'];
+
 export interface AcademicSemester {
   id: string;
   sessionId: string;
   sessionName: string;
   name: string;
+  semesterParity?: SemesterParity;
+  academicLevel: AcademicLevel;
+  ugTrack?: UgTrack | '';
   status: 'active' | 'closed';
   driveFolderId: string;
   driveFolderUrl: string;
+  createdByUid: string;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface AcademicPaper {
+  id: string;
+  sessionId: string;
+  semesterId: string;
+  sessionName: string;
+  semesterName: string;
+  semesterParity: SemesterParity;
+  academicLevel: AcademicLevel;
+  ugTrack?: UgTrack | '';
+  courseType: CourseType;
+  paperCode: string;
+  paperName: string;
+  paperCodeAndName: string;
+  driveFolderId: string;
+  driveFolderUrl: string;
+  status: 'active' | 'archived';
   createdByUid: string;
   createdAt: unknown;
   updatedAt: unknown;
@@ -69,6 +109,8 @@ export interface StudentRosterEntry {
   semesterId: string;
   sessionName: string;
   semesterName: string;
+  academicLevel: AcademicLevel;
+  ugTrack?: UgTrack | '';
   department: string;
   createdByUid: string;
   createdAt: unknown;
@@ -83,6 +125,11 @@ export interface AssignmentSubmission {
   collegeRollNo: string;
   universityRollNo: string;
   subject: string;
+  courseType?: CourseType | '';
+  paperCode?: string;
+  semesterParity?: SemesterParity | '';
+  academicLevel?: AcademicLevel | '';
+  ugTrack?: UgTrack | '';
   professorName: string;
   documentType: DocumentType;
   sessionId: string;

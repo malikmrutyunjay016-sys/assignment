@@ -3,6 +3,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   onSnapshot,
   query,
   serverTimestamp,
@@ -12,10 +13,13 @@ import {
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import {
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   FileCheck2,
   FileUp,
+  KeyRound,
   Loader2,
   Pencil,
   Search,
@@ -25,47 +29,101 @@ import {
 import {
   deleteDriveFile,
   deleteVaultFile,
+  ensureDriveFolder,
   ProcessedPdfResponse,
   processPdfOnServer,
   uploadStagedToDrive,
 } from '../lib/api';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
+  AcademicPaper,
   AcademicSemester,
   AcademicSession,
   AssignmentSubmission,
   CENTRAL_DRIVE_EMAIL,
+  COURSE_TYPES,
+  CourseType,
   DocumentType,
   formatBytes,
   isBootstrappedAdminEmail,
   LIMITS,
   MAX_COMPRESSED_PDF_BYTES,
-  StudentRosterEntry,
+  SemesterParity,
 } from '../types/portal';
 import { ConfirmDialog } from './ConfirmDialog';
-import { GoogleSignInButton } from './GoogleSignInButton';
 import { PdfPreviewModal } from './PdfPreviewModal';
 
 interface StudentPortalProps {
   user: User | null;
   hasDriveToken: boolean;
-  signingIn: boolean;
-  onGoogleSignIn: () => void;
+}
+
+interface StoredReceipt {
+  submissionId: string;
+  vaultTokens?: Record<string, string>;
 }
 
 const DOC_TYPES: DocumentType[] = ['Assignment', 'Lab Report', 'Project Report', 'Term Paper'];
+const RECEIPTS_STORAGE_KEY = 'mathspcb_student_receipts_v1';
+const DEVICE_OWNER_KEY = 'mathspcb_student_device_id_v1';
 
-export function StudentPortal({
-  user,
-  hasDriveToken,
-  signingIn,
-  onGoogleSignIn,
-}: StudentPortalProps) {
+function generateHighEntropyId(prefix: string): string {
+  const bytes = new Uint8Array(14);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}_${hex}`;
+}
+
+function getOrCreateDeviceOwnerUid(): string {
+  try {
+    const existing = window.localStorage.getItem(DEVICE_OWNER_KEY);
+    if (existing && LIMITS.ID_PATTERN.test(existing) && existing.length >= 20) {
+      return existing;
+    }
+    const created = generateHighEntropyId('stu');
+    window.localStorage.setItem(DEVICE_OWNER_KEY, created);
+    return created;
+  } catch {
+    return generateHighEntropyId('stu');
+  }
+}
+
+function loadStoredReceipts(): StoredReceipt[] {
+  try {
+    const raw = window.localStorage.getItem(RECEIPTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is StoredReceipt =>
+        Boolean(item) && typeof item.submissionId === 'string' && LIMITS.ID_PATTERN.test(item.submissionId)
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredReceipts(receipts: StoredReceipt[]): void {
+  try {
+    window.localStorage.setItem(RECEIPTS_STORAGE_KEY, JSON.stringify(receipts));
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
+
+export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
   const [sessions, setSessions] = useState<AcademicSession[]>([]);
   const [semesters, setSemesters] = useState<AcademicSemester[]>([]);
-  const [rosterMatch, setRosterMatch] = useState<StudentRosterEntry | null>(null);
-  const [submissions, setSubmissions] = useState<AssignmentSubmission[]>([]);
-  const [loadingData, setLoadingData] = useState(false);
+  const [papers, setPapers] = useState<AcademicPaper[]>([]);
+  const [receipts, setReceipts] = useState<StoredReceipt[]>(() => loadStoredReceipts());
+  const [trackedSubsMap, setTrackedSubsMap] = useState<Record<string, AssignmentSubmission>>({});
+  const [signedInSubs, setSignedInSubs] = useState<AssignmentSubmission[]>([]);
+  const [loadingData, setLoadingData] = useState(true);
+
+  // Lookup by Receipt ID (for editing from another device without login)
+  const [receiptLookup, setReceiptLookup] = useState('');
+  const [lookupBusy, setLookupBusy] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Form fields
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -74,37 +132,32 @@ export function StudentPortal({
   const [studentName, setStudentName] = useState('');
   const [collegeRollNo, setCollegeRollNo] = useState('');
   const [universityRollNo, setUniversityRollNo] = useState('');
+  const [studentEmail, setStudentEmail] = useState('');
+  const [selectedCourseType, setSelectedCourseType] = useState<'all' | CourseType>('all');
+  const [selectedPaperId, setSelectedPaperId] = useState<string>('');
+  const [courseType, setCourseType] = useState<CourseType | ''>('');
+  const [paperCode, setPaperCode] = useState('');
   const [subject, setSubject] = useState('');
   const [professorName, setProfessorName] = useState('');
   const [documentType, setDocumentType] = useState<DocumentType>('Assignment');
 
   // File & compression state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const didAutofillRef = useRef<string | null>(null);
   const [compressing, setCompressing] = useState(false);
   const [processedPdf, setProcessedPdf] = useState<ProcessedPdfResponse | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
 
   // Submit & UI state
   const [submitting, setSubmitting] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string; receiptId?: string } | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [previewSubmission, setPreviewSubmission] = useState<AssignmentSubmission | null>(null);
   const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AssignmentSubmission | null>(null);
 
-  // Subscribe to Firestore collections when user is authenticated
+  // Subscribe immediately to active catalog collections (no login required)
   useEffect(() => {
-    if (!user || !user.emailVerified || !user.email) {
-      setSessions([]);
-      setSemesters([]);
-      setRosterMatch(null);
-      setSubmissions([]);
-      return;
-    }
-
     setLoadingData(true);
-    const normalizedEmail = user.email.trim().toLowerCase();
 
     const unsubSessions = onSnapshot(
       query(collection(db, 'sessions'), where('status', '==', 'active')),
@@ -112,6 +165,7 @@ export function StudentPortal({
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AcademicSession);
         list.sort((a, b) => a.name.localeCompare(b.name));
         setSessions(list);
+        setLoadingData(false);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'sessions')
     );
@@ -126,56 +180,134 @@ export function StudentPortal({
       (err) => handleFirestoreError(err, OperationType.LIST, 'semesters')
     );
 
-    const unsubRoster = onSnapshot(
-      query(collection(db, 'students'), where('email', '==', normalizedEmail)),
+    const unsubPapers = onSnapshot(
+      query(collection(db, 'papers'), where('status', '==', 'active')),
       (snap) => {
-        if (!snap.empty) {
-          const entry = { id: snap.docs[0].id, ...snap.docs[0].data() } as StudentRosterEntry;
-          setRosterMatch(entry);
-        } else {
-          setRosterMatch(null);
-        }
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AcademicPaper);
+        list.sort((a, b) => a.paperCodeAndName.localeCompare(b.paperCodeAndName));
+        setPapers(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'students')
-    );
-
-    const unsubSubmissions = onSnapshot(
-      query(collection(db, 'submissions'), where('ownerUid', '==', user.uid)),
-      (snap) => {
-        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AssignmentSubmission);
-        list.sort((a, b) => {
-          const tA = (a.updatedAt as { seconds?: number })?.seconds ?? 0;
-          const tB = (b.updatedAt as { seconds?: number })?.seconds ?? 0;
-          return tB - tA;
-        });
-        setSubmissions(list);
-        setLoadingData(false);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'submissions')
+      (err) => handleFirestoreError(err, OperationType.LIST, 'papers')
     );
 
     return () => {
       unsubSessions();
       unsubSemesters();
-      unsubRoster();
-      unsubSubmissions();
+      unsubPapers();
     };
+  }, []);
+
+  // Subscribe to each tracked student submission receipt in real time (no login required)
+  const receiptIdsKey = useMemo(() => receipts.map((r) => r.submissionId).join(','), [receipts]);
+
+  useEffect(() => {
+    const ids = receiptIdsKey ? receiptIdsKey.split(',').filter(Boolean) : [];
+    if (ids.length === 0) {
+      setTrackedSubsMap({});
+      return;
+    }
+
+    const unsubs = ids.map((subId) =>
+      onSnapshot(
+        doc(db, 'submissions', subId),
+        (snap) => {
+          setTrackedSubsMap((prev) => {
+            const next = { ...prev };
+            if (snap.exists()) {
+              next[subId] = { id: snap.id, ...snap.data() } as AssignmentSubmission;
+            } else {
+              delete next[subId];
+            }
+            return next;
+          });
+        },
+        () => {
+          // Ignore deleted/inaccessible stale receipt IDs gracefully
+        }
+      )
+    );
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [receiptIdsKey]);
+
+  // If an authenticated Google user is also signed in, include any submissions tied to their UID
+  useEffect(() => {
+    if (!user || !user.emailVerified) {
+      setSignedInSubs([]);
+      return;
+    }
+    const unsub = onSnapshot(
+      query(collection(db, 'submissions'), where('ownerUid', '==', user.uid)),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AssignmentSubmission);
+        setSignedInSubs(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'submissions')
+    );
+    return () => unsub();
   }, [user]);
 
-  // Auto-select session/semester and pre-fill roster details once when roster match loads
+  // Combine tracked receipt submissions + signed-in user submissions (deduped)
+  const submissions = useMemo(() => {
+    const merged = new Map<string, AssignmentSubmission>();
+    for (const sub of signedInSubs) merged.set(sub.id, sub);
+    for (const sub of Object.values(trackedSubsMap)) merged.set(sub.id, sub);
+    const list = Array.from(merged.values());
+    list.sort((a, b) => {
+      const tA = (a.updatedAt as { seconds?: number })?.seconds ?? 0;
+      const tB = (b.updatedAt as { seconds?: number })?.seconds ?? 0;
+      return tB - tA;
+    });
+    return list;
+  }, [trackedSubsMap, signedInSubs]);
+
+  // Map stagedFileId -> vaultToken from stored receipts
+  const vaultTokenByFileId = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const r of receipts) {
+      if (r.vaultTokens) {
+        Object.assign(map, r.vaultTokens);
+      }
+    }
+    return map;
+  }, [receipts]);
+
+  const upsertReceipt = (submissionId: string, stagedFileId?: string, vaultToken?: string) => {
+    setReceipts((prev) => {
+      const existing = prev.find((r) => r.submissionId === submissionId);
+      const nextTokens = { ...(existing?.vaultTokens || {}) };
+      if (stagedFileId && vaultToken) {
+        nextTokens[stagedFileId] = vaultToken;
+      }
+      const nextList = existing
+        ? prev.map((r) => (r.submissionId === submissionId ? { submissionId, vaultTokens: nextTokens } : r))
+        : [{ submissionId, vaultTokens: nextTokens }, ...prev];
+      saveStoredReceipts(nextList);
+      return nextList;
+    });
+  };
+
+  const removeReceipt = (submissionId: string) => {
+    setReceipts((prev) => {
+      const nextList = prev.filter((r) => r.submissionId !== submissionId);
+      saveStoredReceipts(nextList);
+      return nextList;
+    });
+    setTrackedSubsMap((prev) => {
+      const next = { ...prev };
+      delete next[submissionId];
+      return next;
+    });
+  };
+
+  // Auto-select first active session when loaded
   useEffect(() => {
-    if (editingId) return;
-    if (rosterMatch && didAutofillRef.current !== rosterMatch.id) {
-      didAutofillRef.current = rosterMatch.id;
-      setStudentName(rosterMatch.name);
-      setCollegeRollNo(rosterMatch.collegeRollNo);
-      setUniversityRollNo(rosterMatch.universityRollNo);
-      if (rosterMatch.sessionId) setSessionId(rosterMatch.sessionId);
-      if (rosterMatch.semesterId) setSemesterId(rosterMatch.semesterId);
-    } else if (!sessionId && sessions.length > 0) {
+    if (!editingId && !sessionId && sessions.length > 0) {
       setSessionId(sessions[0].id);
     }
-  }, [rosterMatch, sessions, editingId, sessionId]);
+  }, [sessions, editingId, sessionId]);
 
   const availableSemesters = useMemo(
     () => semesters.filter((sem) => sem.sessionId === sessionId),
@@ -190,6 +322,25 @@ export function StudentPortal({
     }
   }, [availableSemesters, semesterId]);
 
+  const availablePapersForSemester = useMemo(
+    () => papers.filter((p) => p.sessionId === sessionId && p.semesterId === semesterId),
+    [papers, sessionId, semesterId]
+  );
+
+  const filteredPapersForSemester = useMemo(
+    () =>
+      selectedCourseType === 'all'
+        ? availablePapersForSemester
+        : availablePapersForSemester.filter((p) => p.courseType === selectedCourseType),
+    [availablePapersForSemester, selectedCourseType]
+  );
+
+  useEffect(() => {
+    if (selectedPaperId && !availablePapersForSemester.some((p) => p.id === selectedPaperId)) {
+      setSelectedPaperId('');
+    }
+  }, [availablePapersForSemester, selectedPaperId]);
+
   const editingSubmission = useMemo(
     () => submissions.find((s) => s.id === editingId) || null,
     [submissions, editingId]
@@ -200,7 +351,11 @@ export function StudentPortal({
     if (!q) return submissions;
     return submissions.filter(
       (s) =>
+        s.id.toLowerCase().includes(q) ||
+        s.studentName.toLowerCase().includes(q) ||
         s.subject.toLowerCase().includes(q) ||
+        (s.courseType || '').toLowerCase().includes(q) ||
+        (s.paperCode || '').toLowerCase().includes(q) ||
         s.professorName.toLowerCase().includes(q) ||
         s.fileName.toLowerCase().includes(q) ||
         s.collegeRollNo.toLowerCase().includes(q) ||
@@ -212,19 +367,16 @@ export function StudentPortal({
 
   const resetForm = () => {
     setEditingId(null);
+    setSelectedCourseType('all');
+    setSelectedPaperId('');
+    setCourseType('');
+    setPaperCode('');
     setSubject('');
     setProfessorName('');
     setDocumentType('Assignment');
     setProcessedPdf(null);
     setFileError(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
-    if (rosterMatch) {
-      setStudentName(rosterMatch.name);
-      setCollegeRollNo(rosterMatch.collegeRollNo);
-      setUniversityRollNo(rosterMatch.universityRollNo);
-      setSessionId(rosterMatch.sessionId || sessions[0]?.id || '');
-      setSemesterId(rosterMatch.semesterId || '');
-    }
   };
 
   const handleStartEdit = (sub: AssignmentSubmission) => {
@@ -236,12 +388,60 @@ export function StudentPortal({
     setStudentName(sub.studentName);
     setCollegeRollNo(sub.collegeRollNo);
     setUniversityRollNo(sub.universityRollNo);
+    setStudentEmail(sub.ownerEmail || '');
+    setCourseType(sub.courseType || '');
+    setPaperCode(sub.paperCode || '');
+    setSelectedCourseType(sub.courseType || 'all');
+    const matchedPaper = papers.find(
+      (p) =>
+        p.sessionId === sub.sessionId &&
+        p.semesterId === sub.semesterId &&
+        (p.paperCodeAndName === sub.subject || (sub.paperCode && p.paperCode === sub.paperCode))
+    );
+    setSelectedPaperId(matchedPaper ? matchedPaper.id : '');
     setSubject(sub.subject);
     setProfessorName(sub.professorName);
     setDocumentType(sub.documentType);
     setProcessedPdf(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleLookupReceipt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const id = receiptLookup.trim();
+    if (!id) return;
+    if (!LIMITS.ID_PATTERN.test(id) || id.length < 20 || id.length > LIMITS.ID_MAX) {
+      setFeedback({ kind: 'error', text: 'Enter a valid Submission Receipt ID (e.g. sub_...).' });
+      return;
+    }
+
+    setLookupBusy(true);
+    setFeedback(null);
+    try {
+      const snap = await getDoc(doc(db, 'submissions', id));
+      if (!snap.exists()) {
+        setFeedback({ kind: 'error', text: `No submission found for Receipt ID "${id}".` });
+        return;
+      }
+      upsertReceipt(id);
+      setReceiptLookup('');
+      setFeedback({ kind: 'success', text: `Loaded submission record "${id}" into your list.` });
+    } catch {
+      setFeedback({ kind: 'error', text: 'Unable to retrieve that Receipt ID. Check the code and try again.' });
+    } finally {
+      setLookupBusy(false);
+    }
+  };
+
+  const handleCopyReceipt = async (id: string) => {
+    try {
+      await navigator.clipboard.writeText(id);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 2000);
+    } catch {
+      // Fallback ignored if clipboard blocked
+    }
   };
 
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -281,8 +481,11 @@ export function StudentPortal({
     if (universityRollNo.trim().length < LIMITS.ROLL_MIN || universityRollNo.trim().length > LIMITS.ROLL_MAX) {
       return 'Please enter a valid University Roll No.';
     }
+    if (studentEmail.trim().length > LIMITS.EMAIL_MAX) {
+      return 'Email address is too long.';
+    }
     if (subject.trim().length < LIMITS.SUBJECT_MIN || subject.trim().length > LIMITS.SUBJECT_MAX) {
-      return 'Please enter the Subject name.';
+      return 'Please enter the Subject / Paper Code and Name.';
     }
     if (professorName.trim().length < LIMITS.PROFESSOR_MIN || professorName.trim().length > LIMITS.PROFESSOR_MAX) {
       return 'Please enter the Professor name.';
@@ -294,7 +497,6 @@ export function StudentPortal({
   };
 
   const executeSaveSubmission = async () => {
-    if (!user || !user.email) return;
     const validationErr = validateFields();
     if (validationErr) {
       setFeedback({ kind: 'error', text: validationErr });
@@ -312,15 +514,23 @@ export function StudentPortal({
     setFeedback(null);
 
     try {
-      const canUploadDirectlyToCentralDrive =
-        hasDriveToken &&
-        Boolean(targetSemester.driveFolderId) &&
-        (user.email.toLowerCase() === CENTRAL_DRIVE_EMAIL || isBootstrappedAdminEmail(user.email));
+      const normalizedEmail = (studentEmail.trim() || user?.email || '').toLowerCase().slice(0, LIMITS.EMAIL_MAX);
+      const canUploadDirectlyToCentralDrive = Boolean(
+        user?.email &&
+          user.emailVerified &&
+          hasDriveToken &&
+          targetSemester.driveFolderId &&
+          (user.email.toLowerCase() === CENTRAL_DRIVE_EMAIL || isBootstrappedAdminEmail(user.email))
+      );
 
       const cleanRoll = collegeRollNo.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
       const cleanSubj = subject.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
       const baseFileName = processedPdf?.fileName || editingSubmission?.fileName || 'submission.pdf';
       const driveTargetName = `${cleanRoll}_${cleanSubj}_${baseFileName}`.slice(0, LIMITS.FILE_NAME_MAX);
+      const targetParity: SemesterParity | '' =
+        targetSemester.semesterParity === 'Odd' || targetSemester.semesterParity === 'Even'
+          ? targetSemester.semesterParity
+          : '';
 
       if (editingSubmission) {
         let driveFileId = editingSubmission.driveFileId;
@@ -334,9 +544,9 @@ export function StudentPortal({
         let wasCompressed = editingSubmission.wasCompressed;
 
         if (processedPdf) {
-          // Clean up old staged file if replaced
           if (editingSubmission.stagedFileId && editingSubmission.stagedFileId !== processedPdf.stagedFileId) {
-            await deleteVaultFile(editingSubmission.stagedFileId);
+            const oldToken = vaultTokenByFileId[editingSubmission.stagedFileId];
+            await deleteVaultFile(editingSubmission.stagedFileId, null, oldToken).catch(() => undefined);
           }
           stagedFileId = processedPdf.stagedFileId;
           fileName = processedPdf.fileName;
@@ -345,16 +555,23 @@ export function StudentPortal({
           wasCompressed = processedPdf.wasCompressed;
 
           if (canUploadDirectlyToCentralDrive) {
+            const courseCategory = courseType || 'MAJOR';
+            const categoryFolder = await ensureDriveFolder(courseCategory, targetSemester.driveFolderId);
+            const pCode = paperCode.trim() || 'PAPER';
+            const pName = subject.trim() || 'Subject';
+            const paperFolderName = `(${pCode}, ${pName})`;
+            const paperFolder = await ensureDriveFolder(paperFolderName, categoryFolder.id);
+
             const driveRes = await uploadStagedToDrive({
               stagedFileId,
-              folderId: targetSemester.driveFolderId,
+              folderId: paperFolder.id,
               targetFileName: driveTargetName,
-              studentEmail: user.email.toLowerCase(),
+              studentEmail: normalizedEmail,
               existingDriveFileId:
                 editingSubmission.semesterId === targetSemester.id ? editingSubmission.driveFileId : undefined,
             });
             driveFileId = driveRes.driveFileId;
-            driveFolderId = targetSemester.driveFolderId;
+            driveFolderId = paperFolder.id;
             driveWebViewLink = driveRes.driveWebViewLink;
             driveSyncStatus = 'synced';
           } else {
@@ -362,41 +579,54 @@ export function StudentPortal({
           }
         }
 
+        const updatePayload: Record<string, unknown> = {
+          studentName: studentName.trim(),
+          collegeRollNo: collegeRollNo.trim(),
+          universityRollNo: universityRollNo.trim(),
+          ownerEmail: normalizedEmail,
+          subject: subject.trim(),
+          courseType: courseType || '',
+          paperCode: paperCode.trim().slice(0, LIMITS.PAPER_CODE_MAX),
+          semesterParity: targetParity,
+          academicLevel: targetSemester.academicLevel || 'UG',
+          ugTrack: targetSemester.ugTrack || '',
+          professorName: professorName.trim(),
+          documentType,
+          sessionId: targetSession.id,
+          semesterId: targetSemester.id,
+          sessionName: targetSession.name,
+          semesterName: targetSemester.name,
+          fileName,
+          originalSizeBytes,
+          compressedSizeBytes,
+          wasCompressed,
+          stagedFileId,
+          driveFolderId,
+          driveSyncStatus,
+          status: 'submitted',
+          updatedAt: serverTimestamp(),
+        };
+
+        if (canUploadDirectlyToCentralDrive) {
+          updatePayload.driveFileId = driveFileId;
+          updatePayload.driveWebViewLink = driveWebViewLink;
+        }
+
         const subRef = doc(db, 'submissions', editingSubmission.id);
         try {
-          await updateDoc(subRef, {
-            studentName: studentName.trim(),
-            collegeRollNo: collegeRollNo.trim(),
-            universityRollNo: universityRollNo.trim(),
-            subject: subject.trim(),
-            professorName: professorName.trim(),
-            documentType,
-            sessionId: targetSession.id,
-            semesterId: targetSemester.id,
-            sessionName: targetSession.name,
-            semesterName: targetSemester.name,
-            fileName,
-            originalSizeBytes,
-            compressedSizeBytes,
-            wasCompressed,
-            stagedFileId,
-            driveFileId,
-            driveFolderId,
-            driveWebViewLink,
-            driveSyncStatus,
-            status: 'submitted',
-            updatedAt: serverTimestamp(),
-          });
+          await updateDoc(subRef, updatePayload);
         } catch (err) {
           handleFirestoreError(err, OperationType.UPDATE, `submissions/${editingSubmission.id}`);
         }
 
+        upsertReceipt(editingSubmission.id, processedPdf?.stagedFileId, processedPdf?.vaultToken);
         setFeedback({
           kind: 'success',
           text:
             driveSyncStatus === 'synced'
               ? 'Submission updated and synced to Google Drive.'
               : 'Submission updated and staged securely for Google Drive sync.',
+          receiptId: editingSubmission.id,
         });
         resetForm();
       } else if (processedPdf) {
@@ -406,27 +636,41 @@ export function StudentPortal({
         let driveSyncStatus: 'synced' | 'pending_drive_sync' = 'pending_drive_sync';
 
         if (canUploadDirectlyToCentralDrive) {
+          const courseCategory = courseType || 'MAJOR';
+          const categoryFolder = await ensureDriveFolder(courseCategory, targetSemester.driveFolderId);
+          const pCode = paperCode.trim() || 'PAPER';
+          const pName = subject.trim() || 'Subject';
+          const paperFolderName = `(${pCode}, ${pName})`;
+          const paperFolder = await ensureDriveFolder(paperFolderName, categoryFolder.id);
+
           const driveRes = await uploadStagedToDrive({
             stagedFileId: processedPdf.stagedFileId,
-            folderId: targetSemester.driveFolderId,
+            folderId: paperFolder.id,
             targetFileName: driveTargetName,
-            studentEmail: user.email.toLowerCase(),
+            studentEmail: normalizedEmail,
           });
           driveFileId = driveRes.driveFileId;
-          driveFolderId = targetSemester.driveFolderId;
+          driveFolderId = paperFolder.id;
           driveWebViewLink = driveRes.driveWebViewLink;
           driveSyncStatus = 'synced';
         }
 
-        const newDocRef = doc(collection(db, 'submissions'));
+        const submissionId = generateHighEntropyId('sub');
+        const ownerUid = user?.uid || getOrCreateDeviceOwnerUid();
+        const newDocRef = doc(db, 'submissions', submissionId);
         try {
           await setDoc(newDocRef, {
-            ownerUid: user.uid,
-            ownerEmail: user.email.toLowerCase(),
+            ownerUid,
+            ownerEmail: normalizedEmail,
             studentName: studentName.trim(),
             collegeRollNo: collegeRollNo.trim(),
             universityRollNo: universityRollNo.trim(),
             subject: subject.trim(),
+            courseType: courseType || '',
+            paperCode: paperCode.trim().slice(0, LIMITS.PAPER_CODE_MAX),
+            semesterParity: targetParity,
+            academicLevel: targetSemester.academicLevel || 'UG',
+            ugTrack: targetSemester.ugTrack || '',
             professorName: professorName.trim(),
             documentType,
             sessionId: targetSession.id,
@@ -447,15 +691,17 @@ export function StudentPortal({
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `submissions/${newDocRef.id}`);
+          handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
         }
 
+        upsertReceipt(submissionId, processedPdf.stagedFileId, processedPdf.vaultToken);
         setFeedback({
           kind: 'success',
           text:
             driveSyncStatus === 'synced'
               ? 'Assignment submitted and stored in Google Drive.'
-              : 'Assignment compressed (<= 700 KB) and queued for central Google Drive sync.',
+              : 'Assignment compressed (<= 700 KB) and submitted. Save your Receipt ID below to edit later from any device.',
+          receiptId: submissionId,
         });
         resetForm();
       }
@@ -492,13 +738,15 @@ export function StudentPortal({
         await deleteDriveFile(deleteTarget.driveFileId).catch(() => undefined);
       }
       if (deleteTarget.stagedFileId) {
-        await deleteVaultFile(deleteTarget.stagedFileId).catch(() => undefined);
+        const token = vaultTokenByFileId[deleteTarget.stagedFileId];
+        await deleteVaultFile(deleteTarget.stagedFileId, null, token).catch(() => undefined);
       }
       try {
         await deleteDoc(doc(db, 'submissions', deleteTarget.id));
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `submissions/${deleteTarget.id}`);
       }
+      removeReceipt(deleteTarget.id);
       if (editingId === deleteTarget.id) resetForm();
       setFeedback({ kind: 'success', text: `Deleted submission "${deleteTarget.fileName}".` });
     } catch (err: unknown) {
@@ -512,41 +760,16 @@ export function StudentPortal({
     }
   };
 
-  if (!user) {
-    return (
-      <section className="max-w-3xl mx-auto py-14 px-6">
-        <div className="bg-white border border-slate-200 rounded-xl p-10">
-          <p className="text-xs font-medium text-blue-700 mb-2">Student Submission Workspace</p>
-          <h1 className="text-3xl font-bold tracking-tight text-slate-900 mb-3 text-balance">
-            Submit Assignments & Lab Reports
-          </h1>
-          <p className="text-base text-slate-600 leading-relaxed mb-8 max-w-xl">
-            Sign in with your verified Google account to upload PDF reports, compress oversized files automatically to 700 KB or less, and manage your academic submissions.
-          </p>
-          <GoogleSignInButton onClick={onGoogleSignIn} disabled={signingIn} />
-        </div>
-      </section>
-    );
-  }
-
   return (
     <div className="max-w-6xl mx-auto px-6 py-8 space-y-10">
-      {/* Header & Roster Context */}
+      {/* Header */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-slate-200 pb-6">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            {editingSubmission ? 'Edit Submission Record' : 'New Assignment or Report Submission'}
+            {editingSubmission ? 'Edit Submission Record' : 'Submit Assignment or Lab Report'}
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Signed in as <span className="font-medium text-slate-900">{user.email}</span>
-            {rosterMatch && (
-              <>
-                <span className="mx-2 text-slate-300">·</span>
-                <span className="text-emerald-700 font-medium">
-                  Roster matched ({rosterMatch.collegeRollNo} / {rosterMatch.universityRollNo})
-                </span>
-              </>
-            )}
+            No login required — upload PDF documents (automatically compressed to 700 KB or less) and keep your Receipt ID to edit later.
           </p>
         </div>
         {editingSubmission && (
@@ -563,17 +786,42 @@ export function StudentPortal({
 
       {feedback && (
         <div
-          className={`flex items-center justify-between gap-4 px-4 py-3 rounded-lg border text-sm ${
+          className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-lg border text-sm ${
             feedback.kind === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
               : 'bg-red-50 border-red-200 text-red-900'
           }`}
         >
-          <span>{feedback.text}</span>
+          <div className="space-y-1">
+            <div>{feedback.text}</div>
+            {feedback.receiptId && (
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-emerald-800">Receipt ID:</span>
+                <span className="font-mono font-semibold text-emerald-950">{feedback.receiptId}</span>
+                <button
+                  type="button"
+                  onClick={() => handleCopyReceipt(feedback.receiptId!)}
+                  className="inline-flex items-center gap-1 text-emerald-800 underline hover:text-emerald-950 cursor-pointer"
+                >
+                  {copiedId === feedback.receiptId ? (
+                    <>
+                      <Check className="w-3 h-3" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      Copy
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={() => setFeedback(null)}
-            className="text-current opacity-70 hover:opacity-100 cursor-pointer"
+            className="text-current opacity-70 hover:opacity-100 cursor-pointer self-start sm:self-center"
             aria-label="Dismiss message"
           >
             <X className="w-4 h-4" />
@@ -619,7 +867,7 @@ export function StudentPortal({
               {availableSemesters.length === 0 && <option value="">No active semesters</option>}
               {availableSemesters.map((sem) => (
                 <option key={sem.id} value={sem.id}>
-                  {sem.name}
+                  {sem.name} ({sem.semesterParity || 'Odd'} · {sem.academicLevel || 'UG'}{sem.ugTrack ? ` - ${sem.ugTrack}` : ''})
                 </option>
               ))}
             </select>
@@ -644,7 +892,7 @@ export function StudentPortal({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-5">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-student-name">
               Student Full Name *
@@ -692,12 +940,85 @@ export function StudentPortal({
               className="w-full h-10 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
             />
           </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-student-email">
+              Email (Optional)
+            </label>
+            <input
+              id="sub-student-email"
+              type="email"
+              maxLength={LIMITS.EMAIL_MAX}
+              value={studentEmail}
+              onChange={(e) => setStudentEmail(e.target.value)}
+              placeholder="For Drive copy access"
+              className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+            />
+          </div>
         </div>
+
+        {availablePapersForSemester.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-5 pt-1">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-course-type">
+                Course Category
+              </label>
+              <select
+                id="sub-course-type"
+                value={selectedCourseType}
+                onChange={(e) => {
+                  const nextCat = e.target.value as 'all' | CourseType;
+                  setSelectedCourseType(nextCat);
+                  setSelectedPaperId('');
+                  setCourseType(nextCat === 'all' ? '' : nextCat);
+                }}
+                className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+              >
+                <option value="all">All Categories (MAJOR / MINOR / SEC / MDC)</option>
+                {COURSE_TYPES.map((ct) => (
+                  <option key={ct} value={ct}>
+                    {ct}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="md:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-paper-select">
+                Select Paper Code & Name
+              </label>
+              <select
+                id="sub-paper-select"
+                value={selectedPaperId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedPaperId(nextId);
+                  const found = availablePapersForSemester.find((p) => p.id === nextId);
+                  if (found) {
+                    setSubject(found.paperCodeAndName);
+                    setCourseType(found.courseType);
+                    setPaperCode(found.paperCode);
+                  } else {
+                    setPaperCode('');
+                  }
+                }}
+                className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+              >
+                <option value="">Choose a configured paper (or type manually below)</option>
+                {filteredPapersForSemester.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    [{p.courseType}] {p.paperCodeAndName}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-subject">
-              Subject *
+              Subject / Paper Code & Name *
             </label>
             <input
               id="sub-subject"
@@ -705,8 +1026,11 @@ export function StudentPortal({
               required
               maxLength={LIMITS.SUBJECT_MAX}
               value={subject}
-              onChange={(e) => setSubject(e.target.value)}
-              placeholder="e.g. Linear Algebra & Differential Equations"
+              onChange={(e) => {
+                setSubject(e.target.value);
+                if (selectedPaperId) setSelectedPaperId('');
+              }}
+              placeholder="e.g. MATH-MJ-101 — Linear Algebra & Differential Equations"
               className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
             />
           </div>
@@ -815,36 +1139,59 @@ export function StudentPortal({
         </div>
       </form>
 
-      {/* Submissions Table */}
+      {/* Submissions Table & Receipt Retrieval */}
       <section className="space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold text-slate-900">Your Submitted Records</h2>
             <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-              {submissions.length} total {submissions.length === 1 ? 'submission' : 'submissions'}
+              {submissions.length} tracked {submissions.length === 1 ? 'submission' : 'submissions'} on this device
             </p>
           </div>
-          <div className="relative w-full sm:w-72">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Search subject, professor, roll no..."
-              className="w-full h-9 pl-9 pr-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-            />
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <form onSubmit={handleLookupReceipt} className="flex items-center gap-1.5">
+              <div className="relative">
+                <KeyRound className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={receiptLookup}
+                  onChange={(e) => setReceiptLookup(e.target.value)}
+                  placeholder="Load by Receipt ID..."
+                  className="h-9 w-52 pl-8 pr-2.5 text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={lookupBusy || !receiptLookup.trim()}
+                className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                {lookupBusy ? 'Loading...' : 'Load'}
+              </button>
+            </form>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Search subject, roll no..."
+                className="w-full h-9 pl-9 pr-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+              />
+            </div>
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          {loadingData ? (
-            <div className="p-8 text-center text-sm text-slate-500">Loading your submissions...</div>
+          {loadingData && submissions.length === 0 ? (
+            <div className="p-8 text-center text-sm text-slate-500">Loading academic catalog...</div>
           ) : filteredSubmissions.length === 0 ? (
             <div className="p-10 text-center">
               <FileCheck2 className="w-7 h-7 text-slate-300 mx-auto mb-2" />
-              <p className="text-sm font-medium text-slate-800">No submissions recorded yet</p>
+              <p className="text-sm font-medium text-slate-800">No submissions on this device yet</p>
               <p className="text-xs text-slate-500 mt-1">
-                Complete the form above to upload your first assignment or lab report PDF.
+                Submit a PDF above or enter an existing Receipt ID to load and edit a previous submission.
               </p>
             </div>
           ) : (
@@ -853,7 +1200,7 @@ export function StudentPortal({
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-600">
                     <th className="py-2.5 px-4">Subject & File</th>
-                    <th className="py-2.5 px-4">Roll Numbers</th>
+                    <th className="py-2.5 px-4">Student & Roll Nos</th>
                     <th className="py-2.5 px-4">Professor</th>
                     <th className="py-2.5 px-4">Session / Semester</th>
                     <th className="py-2.5 px-4 text-right">Size</th>
@@ -868,18 +1215,35 @@ export function StudentPortal({
                       <tr key={sub.id} className="hover:bg-slate-50/70 transition-colors">
                         <td className="py-3 px-4">
                           <div className="font-medium text-slate-900">{sub.subject}</div>
-                          <div className="text-xs text-slate-500 truncate max-w-[220px]">
+                          <div className="text-xs text-slate-500 truncate max-w-[240px]">
+                            {sub.courseType ? `${sub.courseType} · ` : ''}
                             {sub.documentType} · {sub.fileName}
                           </div>
+                          <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-400 mt-0.5">
+                            <span>{sub.id}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyReceipt(sub.id)}
+                              title="Copy Receipt ID"
+                              className="text-slate-400 hover:text-blue-700 cursor-pointer"
+                            >
+                              {copiedId === sub.id ? <Check className="w-3 h-3 text-emerald-700" /> : <Copy className="w-3 h-3" />}
+                            </button>
+                          </div>
                         </td>
-                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700">
-                          <div>Col: {sub.collegeRollNo}</div>
-                          <div className="text-slate-500">Uni: {sub.universityRollNo}</div>
+                        <td className="py-3 px-4 text-xs text-slate-700">
+                          <div className="font-medium text-slate-900">{sub.studentName}</div>
+                          <div className="font-mono tabular-nums text-slate-500">
+                            Col: {sub.collegeRollNo} · Uni: {sub.universityRollNo}
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-slate-700">{sub.professorName}</td>
                         <td className="py-3 px-4 text-xs text-slate-700">
                           <div>{sub.sessionName}</div>
-                          <div className="text-slate-500">{sub.semesterName}</div>
+                          <div className="text-slate-500">
+                            {sub.semesterName}
+                            {sub.semesterParity ? ` (${sub.semesterParity})` : ''}
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-800 whitespace-nowrap">
                           {formatBytes(sub.compressedSizeBytes)}
@@ -936,6 +1300,7 @@ export function StudentPortal({
 
       <PdfPreviewModal
         submission={previewSubmission}
+        vaultToken={previewSubmission ? vaultTokenByFileId[previewSubmission.stagedFileId] : null}
         onClose={() => setPreviewSubmission(null)}
       />
 
