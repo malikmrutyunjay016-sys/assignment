@@ -38,6 +38,7 @@ const DATA_DIR = resolveWritableDataDir();
 const TMP_DIR = path.resolve(DATA_DIR, 'tmp');
 const VAULT_DIR = path.resolve(DATA_DIR, 'vault');
 const ADMIN_AUTH_FILE = path.resolve(DATA_DIR, 'admin-auth.json');
+const ADMIN_USERS_FILE = path.resolve(DATA_DIR, 'admin-users.json');
 const COMPRESS_SCRIPT = path.resolve(ROOT_DIR, 'scripts', 'compress_pdf.py');
 const MAX_PDF_BYTES = 700_000;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB input upload cap before compression
@@ -91,6 +92,12 @@ function getEnvAdminConfig(): { adminId: string; passcode: string; rawPasscode: 
   const rawEnvId = (process.env.ADMIN_ID || 'admin').trim();
   const adminId = stripMatchingQuotes(rawEnvId) || 'admin';
   return { adminId, passcode, rawPasscode: rawEnvPass };
+}
+
+function getEnvSetupKeyword(): string | null {
+  const raw = (process.env.ADMIN_SETUP_KEYWORD || '').trim();
+  const cleaned = stripMatchingQuotes(raw);
+  return cleaned || null;
 }
 
 const SESSION_SECRET = (() => {
@@ -197,6 +204,21 @@ function readStoredAdminAuth(): StoredAdminAuth | null {
   }
 }
 
+function readRegisteredAdmins(): StoredAdminAuth[] {
+  if (!fs.existsSync(ADMIN_USERS_FILE)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(ADMIN_USERS_FILE, 'utf8'));
+    return Array.isArray(parsed) ? (parsed as StoredAdminAuth[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRegisteredAdmins(users: StoredAdminAuth[]): void {
+  fs.mkdirSync(path.dirname(ADMIN_USERS_FILE), { recursive: true });
+  fs.writeFileSync(ADMIN_USERS_FILE, JSON.stringify(users, null, 2), { mode: 0o600 });
+}
+
 async function verifyFirebaseCaller(req: Request): Promise<DecodedIdToken | null> {
   if (!adminApp) return null;
   const authHeader = req.headers.authorization;
@@ -251,17 +273,21 @@ async function startServer() {
   // ============================================
   app.get('/api/admin/status', (_req: Request, res: Response) => {
     const envCfg = getEnvAdminConfig();
+    const keywordRegistrationEnabled = Boolean(getEnvSetupKeyword());
     if (envCfg) {
       return res.json({
         configured: true,
         envManaged: true,
+        keywordRegistrationEnabled,
         adminIdHint: null,
       });
     }
     const stored = readStoredAdminAuth();
+    const registered = readRegisteredAdmins();
     return res.json({
-      configured: Boolean(stored),
+      configured: Boolean(stored) || registered.length > 0,
       envManaged: false,
+      keywordRegistrationEnabled,
       adminIdHint: null,
     });
   });
@@ -271,7 +297,7 @@ async function startServer() {
     if (getEnvAdminConfig()) {
       return res.status(409).json({ error: 'Admin credentials are managed via environment secrets.' });
     }
-    if (readStoredAdminAuth()) {
+    if (readStoredAdminAuth() || readRegisteredAdmins().length > 0) {
       return res.status(409).json({ error: 'Admin credentials have already been claimed.' });
     }
 
@@ -310,6 +336,61 @@ async function startServer() {
     return res.status(201).json({ token, adminId });
   });
 
+  // Keyword-protected admin registration (requires ADMIN_SETUP_KEYWORD env var)
+  app.post('/api/admin/register', (req: Request, res: Response) => {
+    const expectedKeyword = getEnvSetupKeyword();
+    if (!expectedKeyword) {
+      return res.status(503).json({
+        error: 'Admin registration keyword is not configured on this server. Set ADMIN_SETUP_KEYWORD in Settings → Secrets (or Vercel Environment Variables) and redeploy.',
+      });
+    }
+
+    const keyword = typeof req.body?.keyword === 'string' ? req.body.keyword.trim() : '';
+    const adminId = typeof req.body?.adminId === 'string' ? req.body.adminId.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!keyword || !safeCompareStrings(keyword.toLowerCase(), expectedKeyword.toLowerCase())) {
+      return res.status(403).json({ error: 'Invalid admin setup keyword.' });
+    }
+    if (!/^[a-zA-Z0-9_@.\-]{3,64}$/.test(adminId)) {
+      return res.status(400).json({ error: 'Admin ID must be 3-64 characters (letters, numbers, ., _, -, @).' });
+    }
+    if (password.length < 8 || password.length > 128) {
+      return res.status(400).json({ error: 'Admin password must be between 8 and 128 characters.' });
+    }
+
+    const envCfg = getEnvAdminConfig();
+    if (envCfg && safeCompareStrings(adminId.toLowerCase(), envCfg.adminId.toLowerCase())) {
+      return res.status(409).json({ error: 'That Admin ID is already reserved by environment secrets. Choose another Admin ID.' });
+    }
+
+    const stored = readStoredAdminAuth();
+    if (stored && safeCompareStrings(adminId.toLowerCase(), stored.adminId.toLowerCase())) {
+      return res.status(409).json({ error: 'That Admin ID already exists. Sign in or choose a different Admin ID.' });
+    }
+
+    const users = readRegisteredAdmins();
+    if (users.some((u) => safeCompareStrings(adminId.toLowerCase(), u.adminId.toLowerCase()))) {
+      return res.status(409).json({ error: 'That Admin ID is already registered. Sign in or choose a different Admin ID.' });
+    }
+
+    const { salt, hash } = hashPassword(password);
+    users.push({
+      adminId,
+      salt,
+      hash,
+      createdAt: new Date().toISOString(),
+    });
+
+    try {
+      saveRegisteredAdmins(users);
+    } catch {
+      return res.status(500).json({ error: 'Unable to save new admin credentials on server disk.' });
+    }
+
+    return res.status(201).json({ token: signAdminToken(adminId), adminId });
+  });
+
   app.post('/api/admin/login', (req: Request, res: Response) => {
     const adminId = typeof req.body?.adminId === 'string' ? req.body.adminId.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -325,29 +406,39 @@ async function startServer() {
         safeCompareStrings(password, envCfg.passcode) ||
         safeCompareStrings(password.trim(), envCfg.passcode) ||
         safeCompareStrings(password, envCfg.rawPasscode);
-      if (!idMatch || !passMatch) {
-        return res.status(401).json({ error: 'Invalid Admin ID or password.' });
+      if (idMatch && passMatch) {
+        return res.json({ token: signAdminToken(envCfg.adminId), adminId: envCfg.adminId });
       }
-      return res.json({ token: signAdminToken(envCfg.adminId), adminId: envCfg.adminId });
     }
 
     const stored = readStoredAdminAuth();
-    if (!stored) {
+    if (stored) {
+      const idMatch = safeCompareStrings(adminId.toLowerCase(), stored.adminId.toLowerCase());
+      const { hash } = hashPassword(password, stored.salt);
+      const hashMatch = safeCompareStrings(hash, stored.hash);
+      if (idMatch && hashMatch) {
+        return res.json({ token: signAdminToken(stored.adminId), adminId: stored.adminId });
+      }
+    }
+
+    const registered = readRegisteredAdmins();
+    for (const account of registered) {
+      const idMatch = safeCompareStrings(adminId.toLowerCase(), account.adminId.toLowerCase());
+      const { hash } = hashPassword(password, account.salt);
+      const hashMatch = safeCompareStrings(hash, account.hash);
+      if (idMatch && hashMatch) {
+        return res.json({ token: signAdminToken(account.adminId), adminId: account.adminId });
+      }
+    }
+
+    if (!envCfg && !stored && registered.length === 0) {
       return res.status(404).json({
         error: 'Admin credentials are not configured on this published server yet. Create credentials below or sign in with Google.',
         code: 'ADMIN_NOT_CONFIGURED',
       });
     }
 
-    const idMatch = safeCompareStrings(adminId.toLowerCase(), stored.adminId.toLowerCase());
-    const { hash } = hashPassword(password, stored.salt);
-    const hashMatch = safeCompareStrings(hash, stored.hash);
-
-    if (!idMatch || !hashMatch) {
-      return res.status(401).json({ error: 'Invalid Admin ID or password.' });
-    }
-
-    return res.json({ token: signAdminToken(stored.adminId), adminId: stored.adminId });
+    return res.status(401).json({ error: 'Invalid Admin ID or password.' });
   });
 
   app.get('/api/admin/me', (req: Request, res: Response) => {

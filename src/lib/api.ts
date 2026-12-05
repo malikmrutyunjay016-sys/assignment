@@ -3,6 +3,7 @@ import { clearDriveAccessToken, getDriveAccessToken, getFirebaseIdToken } from '
 export interface AdminStatusResponse {
   configured: boolean;
   envManaged: boolean;
+  keywordRegistrationEnabled?: boolean;
   adminIdHint: string | null;
 }
 
@@ -85,6 +86,23 @@ export async function setupAdminCredentials(adminId: string, password: string): 
     throw new ApiError(message, res.status, code);
   }
   return parseJsonOrThrow<{ token: string; adminId: string }>(res, 'Admin setup failed.');
+}
+
+export async function registerAdminWithKeyword(
+  keyword: string,
+  adminId: string,
+  password: string
+): Promise<{ token: string; adminId: string }> {
+  const res = await fetch('/api/admin/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keyword, adminId, password }),
+  });
+  if (!res.ok) {
+    const { message, code } = await parseErrorPayload(res, 'Admin registration failed.');
+    throw new ApiError(message, res.status, code);
+  }
+  return parseJsonOrThrow<{ token: string; adminId: string }>(res, 'Admin registration failed.');
 }
 
 export async function loginAdmin(adminId: string, password: string): Promise<{ token: string; adminId: string }> {

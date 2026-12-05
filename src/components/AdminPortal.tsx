@@ -38,6 +38,7 @@ import {
   getAdminStatus,
   loginAdmin,
   loginAdminWithGoogle,
+  registerAdminWithKeyword,
   setupAdminCredentials,
   uploadStagedToDrive,
 } from '../lib/api';
@@ -120,6 +121,9 @@ export function AdminPortal({
   const [authLoading, setAuthLoading] = useState(true);
   const [adminConfigured, setAdminConfigured] = useState(true);
   const [envManaged, setEnvManaged] = useState(false);
+  const [keywordRegistrationEnabled, setKeywordRegistrationEnabled] = useState(false);
+  const [registerMode, setRegisterMode] = useState(false);
+  const [setupKeyword, setSetupKeyword] = useState('');
   const [inputAdminId, setInputAdminId] = useState('');
   const [inputPassword, setInputPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -213,6 +217,7 @@ export function AdminPortal({
         if (!cancelled) {
           setAdminConfigured(status.configured);
           setEnvManaged(status.envManaged);
+          setKeywordRegistrationEnabled(Boolean(status.keywordRegistrationEnabled));
           if (status.adminIdHint) setInputAdminId(status.adminIdHint);
         }
       } catch (err) {
@@ -433,7 +438,12 @@ export function AdminPortal({
     e.preventDefault();
     setAuthError(null);
 
-    if (!adminConfigured) {
+    const isCreatingAccount = !adminConfigured || registerMode;
+    if (isCreatingAccount) {
+      if (registerMode && !setupKeyword.trim()) {
+        setAuthError('Please enter the admin setup keyword.');
+        return;
+      }
       if (inputPassword !== confirmPassword) {
         setAuthError('Passwords do not match.');
         return;
@@ -446,15 +456,19 @@ export function AdminPortal({
 
     setAuthSubmitting(true);
     try {
-      const res = adminConfigured
+      const res = registerMode
+        ? await registerAdminWithKeyword(setupKeyword.trim(), inputAdminId.trim(), inputPassword)
+        : adminConfigured
         ? await loginAdmin(inputAdminId.trim(), inputPassword)
         : await setupAdminCredentials(inputAdminId.trim(), inputPassword);
       setAdminConfigured(true);
+      setRegisterMode(false);
+      setSetupKeyword('');
       setInputPassword('');
       setConfirmPassword('');
       onAdminAuthenticated(res.token, res.adminId);
     } catch (err: unknown) {
-      if (err instanceof ApiError && (err.status === 404 || err.code === 'ADMIN_NOT_CONFIGURED')) {
+      if (!registerMode && err instanceof ApiError && (err.status === 404 || err.code === 'ADMIN_NOT_CONFIGURED')) {
         setAdminConfigured(false);
         setEnvManaged(false);
       }
@@ -1271,20 +1285,56 @@ export function AdminPortal({
   }
 
   if (!adminToken) {
+    const isCreatingAccount = !adminConfigured || registerMode;
     return (
       <section className="max-w-md mx-auto py-14 px-6">
         <div className="bg-white border border-slate-200 rounded-xl p-8">
           <div className="flex items-center gap-2.5 text-slate-900 mb-2">
             <KeyRound className="w-5 h-5 text-blue-700" />
             <h1 className="text-xl font-bold tracking-tight">
-              {adminConfigured ? 'Admin Console Sign-In' : 'Claim Administrator Account'}
+              {registerMode
+                ? 'Create Admin ID & Password'
+                : adminConfigured
+                ? 'Admin Console Sign-In'
+                : 'Claim Administrator Account'}
             </h1>
           </div>
-          <p className="text-sm text-slate-600 leading-relaxed mb-6">
-            {adminConfigured
+          <p className="text-sm text-slate-600 leading-relaxed mb-5">
+            {registerMode
+              ? 'Enter the authorized admin setup keyword along with your chosen Administrator ID and password.'
+              : adminConfigured
               ? 'Enter your Administrator ID and password to manage sessions, semesters, Excel student rosters, and Google Drive storage.'
               : 'Create the initial Administrator ID and password for this portal. For production deployment, set ADMIN_ID and ADMIN_PASSCODE in Settings → Secrets.'}
           </p>
+
+          {adminConfigured && (
+            <div className="grid grid-cols-2 gap-2 p-1 mb-5 bg-slate-100 rounded-lg text-xs font-medium">
+              <button
+                type="button"
+                onClick={() => {
+                  setRegisterMode(false);
+                  setAuthError(null);
+                }}
+                className={`py-1.5 rounded-md transition-colors cursor-pointer ${
+                  !registerMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRegisterMode(true);
+                  setAuthError(null);
+                }}
+                className={`py-1.5 rounded-md transition-colors cursor-pointer ${
+                  registerMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Create Admin ID
+              </button>
+            </div>
+          )}
 
           {authError && (
             <div className="mb-4 px-3.5 py-2.5 text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg">
@@ -1293,6 +1343,32 @@ export function AdminPortal({
           )}
 
           <form onSubmit={handleAdminAuthSubmit} className="space-y-4">
+            {registerMode && (
+              <div>
+                <label htmlFor="admin-setup-keyword" className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Admin Setup Keyword
+                </label>
+                <input
+                  id="admin-setup-keyword"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  value={setupKeyword}
+                  onChange={(e) => setSetupKeyword(e.target.value)}
+                  placeholder="Enter setup keyword"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                />
+                {!keywordRegistrationEnabled && (
+                  <p className="text-[11px] text-amber-700 mt-1">
+                    Set <span className="font-mono">ADMIN_SETUP_KEYWORD</span> in Settings → Secrets (or Vercel Environment Variables) and redeploy to activate keyword registration.
+                  </p>
+                )}
+              </div>
+            )}
+
             <div>
               <label htmlFor="admin-id" className="block text-xs font-medium text-slate-700 mb-1.5">
                 Administrator ID
@@ -1321,11 +1397,11 @@ export function AdminPortal({
                   id="admin-password"
                   type={showPassword ? 'text' : 'password'}
                   required
-                  minLength={adminConfigured ? 1 : 8}
+                  minLength={isCreatingAccount ? 8 : 1}
                   value={inputPassword}
                   onChange={(e) => setInputPassword(e.target.value)}
-                  placeholder={adminConfigured ? 'Enter admin password' : 'Minimum 8 characters'}
-                  autoComplete={adminConfigured ? 'current-password' : 'new-password'}
+                  placeholder={isCreatingAccount ? 'Minimum 8 characters' : 'Enter admin password'}
+                  autoComplete={isCreatingAccount ? 'new-password' : 'current-password'}
                   className="w-full h-10 pl-3 pr-10 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
                 />
                 <button
@@ -1339,7 +1415,7 @@ export function AdminPortal({
               </div>
             </div>
 
-            {!adminConfigured && (
+            {isCreatingAccount && (
               <div>
                 <label htmlFor="admin-password-confirm" className="block text-xs font-medium text-slate-700 mb-1.5">
                   Confirm Password
@@ -1365,6 +1441,8 @@ export function AdminPortal({
             >
               {authSubmitting
                 ? 'Verifying...'
+                : registerMode
+                ? 'Create Admin Account'
                 : adminConfigured
                 ? 'Sign In to Admin Console'
                 : 'Create Admin Credentials'}

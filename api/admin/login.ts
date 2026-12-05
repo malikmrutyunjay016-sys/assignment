@@ -2,6 +2,7 @@ import {
   getEnvAdminConfig,
   hashPassword,
   readJsonBody,
+  readRegisteredAdmins,
   readStoredAdminAuth,
   safeCompareStrings,
   sendJson,
@@ -32,16 +33,35 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       safeCompareStrings(password, envCfg.passcode) ||
       safeCompareStrings(password.trim(), envCfg.passcode) ||
       safeCompareStrings(password, envCfg.rawPasscode);
-    if (!idMatch || !passMatch) {
-      sendJson(res, 401, { error: 'Invalid Admin ID or password.' });
+    if (idMatch && passMatch) {
+      sendJson(res, 200, { token: signAdminToken(envCfg.adminId), adminId: envCfg.adminId });
       return;
     }
-    sendJson(res, 200, { token: signAdminToken(envCfg.adminId), adminId: envCfg.adminId });
-    return;
   }
 
   const stored = readStoredAdminAuth();
-  if (!stored) {
+  if (stored) {
+    const idMatch = safeCompareStrings(adminId.toLowerCase(), stored.adminId.toLowerCase());
+    const { hash } = hashPassword(password, stored.salt);
+    const hashMatch = safeCompareStrings(hash, stored.hash);
+    if (idMatch && hashMatch) {
+      sendJson(res, 200, { token: signAdminToken(stored.adminId), adminId: stored.adminId });
+      return;
+    }
+  }
+
+  const registered = readRegisteredAdmins();
+  for (const account of registered) {
+    const idMatch = safeCompareStrings(adminId.toLowerCase(), account.adminId.toLowerCase());
+    const { hash } = hashPassword(password, account.salt);
+    const hashMatch = safeCompareStrings(hash, account.hash);
+    if (idMatch && hashMatch) {
+      sendJson(res, 200, { token: signAdminToken(account.adminId), adminId: account.adminId });
+      return;
+    }
+  }
+
+  if (!envCfg && !stored && registered.length === 0) {
     sendJson(res, 404, {
       error: 'Admin credentials are not configured on Vercel yet. Set ADMIN_ID and ADMIN_PASSCODE in Vercel Environment Variables, create credentials below, or sign in with Google.',
       code: 'ADMIN_NOT_CONFIGURED',
@@ -49,14 +69,5 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  const idMatch = safeCompareStrings(adminId.toLowerCase(), stored.adminId.toLowerCase());
-  const { hash } = hashPassword(password, stored.salt);
-  const hashMatch = safeCompareStrings(hash, stored.hash);
-
-  if (!idMatch || !hashMatch) {
-    sendJson(res, 401, { error: 'Invalid Admin ID or password.' });
-    return;
-  }
-
-  sendJson(res, 200, { token: signAdminToken(stored.adminId), adminId: stored.adminId });
+  sendJson(res, 401, { error: 'Invalid Admin ID or password.' });
 }

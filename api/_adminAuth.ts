@@ -24,6 +24,7 @@ export const BOOTSTRAPPED_ADMIN_EMAILS = new Set([
 export const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
 const ADMIN_AUTH_FILE = path.resolve(os.tmpdir(), 'mathspcb-portal-data', 'admin-auth.json');
+const ADMIN_USERS_FILE = path.resolve(os.tmpdir(), 'mathspcb-portal-data', 'admin-users.json');
 
 export interface StoredAdminAuth {
   adminId: string;
@@ -83,6 +84,12 @@ export function getEnvAdminConfig(): { adminId: string; passcode: string; rawPas
   const rawEnvId = (process.env.ADMIN_ID || 'admin').trim();
   const adminId = stripMatchingQuotes(rawEnvId) || 'admin';
   return { adminId, passcode, rawPasscode: rawEnvPass };
+}
+
+export function getEnvSetupKeyword(): string | null {
+  const raw = (process.env.ADMIN_SETUP_KEYWORD || '').trim();
+  const cleaned = stripMatchingQuotes(raw);
+  return cleaned || null;
 }
 
 const FALLBACK_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
@@ -191,6 +198,21 @@ export function readStoredAdminAuth(): StoredAdminAuth | null {
 export function writeStoredAdminAuth(record: StoredAdminAuth): void {
   fs.mkdirSync(path.dirname(ADMIN_AUTH_FILE), { recursive: true });
   fs.writeFileSync(ADMIN_AUTH_FILE, JSON.stringify(record, null, 2), { flag: 'wx', mode: 0o600 });
+}
+
+export function readRegisteredAdmins(): StoredAdminAuth[] {
+  if (!fs.existsSync(ADMIN_USERS_FILE)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(ADMIN_USERS_FILE, 'utf8'));
+    return Array.isArray(parsed) ? (parsed as StoredAdminAuth[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveRegisteredAdmins(users: StoredAdminAuth[]): void {
+  fs.mkdirSync(path.dirname(ADMIN_USERS_FILE), { recursive: true });
+  fs.writeFileSync(ADMIN_USERS_FILE, JSON.stringify(users, null, 2), { mode: 0o600 });
 }
 
 export async function verifyFirebaseCaller(req: VercelRequest): Promise<DecodedIdToken | null> {
