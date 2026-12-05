@@ -47,6 +47,10 @@ export default function App() {
       const raw = err instanceof Error ? err.message : '';
       if (raw.includes('popup-blocked')) {
         setAuthNotice('Sign-in popup was blocked by your browser. Please allow popups for this site and try again.');
+      } else if (raw.includes('unauthorized-domain')) {
+        setAuthNotice(
+          `This domain (${window.location.hostname}) is not yet authorized in Firebase Authentication. Add it under Firebase Console → Authentication → Settings → Authorized domains.`
+        );
       } else if (raw.includes('access_denied') || raw.includes('unauthorized')) {
         setAuthNotice(
           `Google sign-in was blocked. Ensure ${CENTRAL_DRIVE_EMAIL} (and any external tester emails) is added to Test Users on your Google Cloud OAuth Consent Screen, or set the app publishing status to In Production.`
