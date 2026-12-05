@@ -103,17 +103,6 @@ export default function App() {
               >
                 Admin Console
               </button>
-              <button
-                type="button"
-                onClick={() => setRoute('policy')}
-                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  route === 'policy'
-                    ? 'border-blue-700 text-slate-900'
-                    : 'border-transparent hover:text-slate-900'
-                }`}
-              >
-                Storage Policy
-              </button>
             </nav>
 
             <div className="flex items-center shrink-0">

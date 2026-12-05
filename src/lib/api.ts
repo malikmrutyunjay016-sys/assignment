@@ -28,21 +28,50 @@ export interface DriveUploadResponse {
   driveWebViewLink: string;
 }
 
-async function parseErrorMessage(res: Response, fallback: string): Promise<string> {
-  try {
-    const data = (await res.json()) as { error?: string };
-    return data?.error || fallback;
-  } catch {
-    return fallback;
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
   }
+}
+
+async function parseErrorPayload(res: Response, fallback: string): Promise<{ message: string; code?: string }> {
+  try {
+    const data = (await res.json()) as { error?: string; code?: string };
+    return { message: data?.error || fallback, code: data?.code };
+  } catch {
+    return { message: fallback };
+  }
+}
+
+async function parseErrorMessage(res: Response, fallback: string): Promise<string> {
+  const { message } = await parseErrorPayload(res, fallback);
+  return message;
+}
+
+async function parseJsonOrThrow<T>(res: Response, fallbackError: string): Promise<T> {
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new ApiError(fallbackError, res.status, 'NON_JSON_RESPONSE');
+  }
+  return res.json() as Promise<T>;
 }
 
 export async function getAdminStatus(): Promise<AdminStatusResponse> {
   const res = await fetch('/api/admin/status');
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, 'Failed to check admin status.'));
+    const { message, code } = await parseErrorPayload(res, 'Failed to check admin status.');
+    throw new ApiError(message, res.status, code);
   }
-  return res.json();
+  return parseJsonOrThrow<AdminStatusResponse>(
+    res,
+    'Admin authentication server did not respond with JSON. Ensure the backend server is running.'
+  );
 }
 
 export async function setupAdminCredentials(adminId: string, password: string): Promise<{ token: string; adminId: string }> {
@@ -52,9 +81,10 @@ export async function setupAdminCredentials(adminId: string, password: string): 
     body: JSON.stringify({ adminId, password }),
   });
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, 'Admin setup failed.'));
+    const { message, code } = await parseErrorPayload(res, 'Admin setup failed.');
+    throw new ApiError(message, res.status, code);
   }
-  return res.json();
+  return parseJsonOrThrow<{ token: string; adminId: string }>(res, 'Admin setup failed.');
 }
 
 export async function loginAdmin(adminId: string, password: string): Promise<{ token: string; adminId: string }> {
@@ -64,9 +94,10 @@ export async function loginAdmin(adminId: string, password: string): Promise<{ t
     body: JSON.stringify({ adminId, password }),
   });
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, 'Admin login failed.'));
+    const { message, code } = await parseErrorPayload(res, 'Admin login failed.');
+    throw new ApiError(message, res.status, code);
   }
-  return res.json();
+  return parseJsonOrThrow<{ token: string; adminId: string }>(res, 'Admin login failed.');
 }
 
 export async function verifyAdminTokenSession(token: string): Promise<{ authenticated: boolean; adminId: string }> {
@@ -74,9 +105,9 @@ export async function verifyAdminTokenSession(token: string): Promise<{ authenti
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!res.ok) {
-    throw new Error('Admin session expired.');
+    throw new ApiError('Admin session expired.', res.status);
   }
-  return res.json();
+  return parseJsonOrThrow<{ authenticated: boolean; adminId: string }>(res, 'Admin session expired.');
 }
 
 export async function loginAdminWithGoogle(): Promise<{ token: string; adminId: string }> {
@@ -91,9 +122,10 @@ export async function loginAdminWithGoogle(): Promise<{ token: string; adminId: 
     },
   });
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, 'Google admin sign-in failed.'));
+    const { message, code } = await parseErrorPayload(res, 'Google admin sign-in failed.');
+    throw new ApiError(message, res.status, code);
   }
-  return res.json();
+  return parseJsonOrThrow<{ token: string; adminId: string }>(res, 'Google admin sign-in failed.');
 }
 
 export async function processPdfOnServer(file: File): Promise<ProcessedPdfResponse> {

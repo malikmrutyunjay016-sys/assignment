@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import dotenv from 'dotenv';
@@ -8,7 +9,6 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import multer from 'multer';
-import { createServer as createViteServer } from 'vite';
 
 dotenv.config();
 
@@ -16,7 +16,25 @@ const execFileAsync = promisify(execFile);
 
 const PORT = Number(process.env.PORT || 3000);
 const ROOT_DIR = process.cwd();
-const DATA_DIR = path.resolve(ROOT_DIR, '.data');
+
+function resolveWritableDataDir(): string {
+  const candidates = [
+    path.resolve(ROOT_DIR, '.data'),
+    path.resolve(os.tmpdir(), 'mathspcb-portal-data'),
+  ];
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.accessSync(dir, fs.constants.W_OK);
+      return dir;
+    } catch {
+      // Try next candidate directory
+    }
+  }
+  return path.resolve(os.tmpdir(), 'mathspcb-portal-data');
+}
+
+const DATA_DIR = resolveWritableDataDir();
 const TMP_DIR = path.resolve(DATA_DIR, 'tmp');
 const VAULT_DIR = path.resolve(DATA_DIR, 'vault');
 const ADMIN_AUTH_FILE = path.resolve(DATA_DIR, 'admin-auth.json');
@@ -54,7 +72,40 @@ const adminApp = firebaseProjectId
     : initializeApp({ projectId: firebaseProjectId })
   : null;
 
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+function stripMatchingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function getEnvAdminConfig(): { adminId: string; passcode: string; rawPasscode: string } | null {
+  const rawEnvPass = (process.env.ADMIN_PASSCODE || process.env.ADMIN_PASSWORD || '').trim();
+  const passcode = stripMatchingQuotes(rawEnvPass);
+  if (!passcode) return null;
+  const rawEnvId = (process.env.ADMIN_ID || 'admin').trim();
+  const adminId = stripMatchingQuotes(rawEnvId) || 'admin';
+  return { adminId, passcode, rawPasscode: rawEnvPass };
+}
+
+const SESSION_SECRET = (() => {
+  if (process.env.SESSION_SECRET?.trim()) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  const envAdmin = getEnvAdminConfig();
+  if (envAdmin) {
+    return crypto
+      .createHash('sha256')
+      .update(`mathspcb-admin-session:${envAdmin.adminId.toLowerCase()}:${envAdmin.passcode}`)
+      .digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+})();
 
 interface StoredAdminAuth {
   adminId: string;
@@ -146,13 +197,6 @@ function readStoredAdminAuth(): StoredAdminAuth | null {
   }
 }
 
-function getEnvAdminConfig(): { adminId: string; passcode: string } | null {
-  const passcode = process.env.ADMIN_PASSCODE?.trim() || '';
-  if (!passcode) return null;
-  const adminId = process.env.ADMIN_ID?.trim() || 'admin';
-  return { adminId, passcode };
-}
-
 async function verifyFirebaseCaller(req: Request): Promise<DecodedIdToken | null> {
   if (!adminApp) return null;
   const authHeader = req.headers.authorization;
@@ -211,14 +255,14 @@ async function startServer() {
       return res.json({
         configured: true,
         envManaged: true,
-        adminIdHint: envCfg.adminId,
+        adminIdHint: null,
       });
     }
     const stored = readStoredAdminAuth();
     return res.json({
       configured: Boolean(stored),
       envManaged: false,
-      adminIdHint: stored?.adminId || null,
+      adminIdHint: null,
     });
   });
 
@@ -250,9 +294,16 @@ async function startServer() {
     };
 
     try {
+      fs.mkdirSync(path.dirname(ADMIN_AUTH_FILE), { recursive: true });
       fs.writeFileSync(ADMIN_AUTH_FILE, JSON.stringify(record, null, 2), { flag: 'wx', mode: 0o600 });
-    } catch {
-      return res.status(409).json({ error: 'Admin credentials have already been initialized.' });
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EEXIST') {
+        return res.status(409).json({ error: 'Admin credentials have already been initialized.' });
+      }
+      return res.status(500).json({
+        error: 'Unable to save admin credentials on server disk. Set ADMIN_ID and ADMIN_PASSCODE in deployment Secrets, or sign in with Google below.',
+      });
     }
 
     const token = signAdminToken(adminId);
@@ -269,8 +320,11 @@ async function startServer() {
 
     const envCfg = getEnvAdminConfig();
     if (envCfg) {
-      const idMatch = safeCompareStrings(adminId, envCfg.adminId);
-      const passMatch = safeCompareStrings(password, envCfg.passcode);
+      const idMatch = safeCompareStrings(adminId.toLowerCase(), envCfg.adminId.toLowerCase());
+      const passMatch =
+        safeCompareStrings(password, envCfg.passcode) ||
+        safeCompareStrings(password.trim(), envCfg.passcode) ||
+        safeCompareStrings(password, envCfg.rawPasscode);
       if (!idMatch || !passMatch) {
         return res.status(401).json({ error: 'Invalid Admin ID or password.' });
       }
@@ -279,10 +333,13 @@ async function startServer() {
 
     const stored = readStoredAdminAuth();
     if (!stored) {
-      return res.status(404).json({ error: 'Admin account not yet configured. Complete first-time setup.' });
+      return res.status(404).json({
+        error: 'Admin credentials are not configured on this published server yet. Create credentials below or sign in with Google.',
+        code: 'ADMIN_NOT_CONFIGURED',
+      });
     }
 
-    const idMatch = safeCompareStrings(adminId, stored.adminId);
+    const idMatch = safeCompareStrings(adminId.toLowerCase(), stored.adminId.toLowerCase());
     const { hash } = hashPassword(password, stored.salt);
     const hashMatch = safeCompareStrings(hash, stored.hash);
 
@@ -796,6 +853,7 @@ async function startServer() {
 
   // Vite dev middleware or production static assets
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

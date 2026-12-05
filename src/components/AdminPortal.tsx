@@ -17,6 +17,7 @@ import {
   Download,
   ExternalLink,
   Eye,
+  EyeOff,
   FileSpreadsheet,
   FolderPlus,
   KeyRound,
@@ -30,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ApiError,
   deleteDriveFile,
   deleteVaultFile,
   ensureDriveFolder,
@@ -121,6 +123,7 @@ export function AdminPortal({
   const [inputAdminId, setInputAdminId] = useState('');
   const [inputPassword, setInputPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
@@ -451,6 +454,10 @@ export function AdminPortal({
       setConfirmPassword('');
       onAdminAuthenticated(res.token, res.adminId);
     } catch (err: unknown) {
+      if (err instanceof ApiError && (err.status === 404 || err.code === 'ADMIN_NOT_CONFIGURED')) {
+        setAdminConfigured(false);
+        setEnvManaged(false);
+      }
       setAuthError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setAuthSubmitting(false);
@@ -1298,6 +1305,9 @@ export function AdminPortal({
                 onChange={(e) => setInputAdminId(e.target.value)}
                 placeholder="e.g. admin_mathspcb"
                 autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
               />
             </div>
@@ -1306,17 +1316,27 @@ export function AdminPortal({
               <label htmlFor="admin-password" className="block text-xs font-medium text-slate-700 mb-1.5">
                 Password
               </label>
-              <input
-                id="admin-password"
-                type="password"
-                required
-                minLength={adminConfigured ? 1 : 8}
-                value={inputPassword}
-                onChange={(e) => setInputPassword(e.target.value)}
-                placeholder={adminConfigured ? 'Enter admin password' : 'Minimum 8 characters'}
-                autoComplete={adminConfigured ? 'current-password' : 'new-password'}
-                className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-              />
+              <div className="relative">
+                <input
+                  id="admin-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  minLength={adminConfigured ? 1 : 8}
+                  value={inputPassword}
+                  onChange={(e) => setInputPassword(e.target.value)}
+                  placeholder={adminConfigured ? 'Enter admin password' : 'Minimum 8 characters'}
+                  autoComplete={adminConfigured ? 'current-password' : 'new-password'}
+                  className="w-full h-10 pl-3 pr-10 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
 
             {!adminConfigured && (
@@ -1326,7 +1346,7 @@ export function AdminPortal({
                 </label>
                 <input
                   id="admin-password-confirm"
-                  type="password"
+                  type={showPassword ? 'text' : 'password'}
                   required
                   minLength={8}
                   value={confirmPassword}
@@ -1350,9 +1370,15 @@ export function AdminPortal({
                 : 'Create Admin Credentials'}
             </button>
 
-            {envManaged && (
+            {envManaged ? (
               <p className="text-xs text-slate-500 text-center">
                 Credentials managed via environment secrets.
+              </p>
+            ) : (
+              <p className="text-xs text-slate-500 text-center leading-relaxed">
+                For persistent ID &amp; password sign-in on published deployments, set{' '}
+                <span className="font-mono text-slate-700">ADMIN_ID</span> and{' '}
+                <span className="font-mono text-slate-700">ADMIN_PASSCODE</span> in deployment Secrets, or use Google Sign-In below.
               </p>
             )}
           </form>
