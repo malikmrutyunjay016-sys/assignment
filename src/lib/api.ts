@@ -1,4 +1,4 @@
-import { getDriveAccessToken, getFirebaseIdToken } from './firebase';
+import { clearDriveAccessToken, getDriveAccessToken, getFirebaseIdToken } from './firebase';
 
 export interface AdminStatusResponse {
   configured: boolean;
@@ -174,6 +174,10 @@ export async function ensureDriveFolder(
   });
 
   if (!res.ok) {
+    if (res.status === 401) {
+      clearDriveAccessToken();
+      throw new Error('Your Google Drive authorization expired. Please sign in with Google again to reconnect Drive.');
+    }
     throw new Error(await parseErrorMessage(res, 'Could not create or find Google Drive folder.'));
   }
   return res.json();
@@ -203,6 +207,10 @@ export async function uploadStagedToDrive(params: {
   });
 
   if (!res.ok) {
+    if (res.status === 401) {
+      clearDriveAccessToken();
+      throw new Error('Your Google Drive authorization expired. Please sign in with Google again to reconnect Drive.');
+    }
     throw new Error(await parseErrorMessage(res, 'Could not upload PDF to Google Drive.'));
   }
   return res.json();
@@ -222,6 +230,10 @@ export async function fetchDrivePdfBlobUrl(driveFileId: string): Promise<string>
     },
   });
   if (!res.ok) {
+    if (res.status === 401) {
+      clearDriveAccessToken();
+      throw new Error('Your Google Drive authorization expired. Please sign in with Google again to stream Drive files.');
+    }
     throw new Error(await parseErrorMessage(res, 'Failed to stream PDF from Google Drive.'));
   }
   const blob = await res.blob();
@@ -242,6 +254,10 @@ export async function deleteDriveFile(driveFileId: string): Promise<void> {
     },
   });
   if (!res.ok) {
+    if (res.status === 401) {
+      clearDriveAccessToken();
+      throw new Error('Your Google Drive authorization expired. Please sign in with Google again.');
+    }
     throw new Error(await parseErrorMessage(res, 'Failed to delete file in Google Drive.'));
   }
 }

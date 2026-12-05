@@ -101,10 +101,37 @@ export async function testFirestoreConnection(): Promise<boolean> {
   }
 }
 
+const driveTokenListeners = new Set<(token: string | null) => void>();
+
+function notifyDriveTokenListeners(token: string | null) {
+  driveTokenListeners.forEach((cb) => cb(token));
+}
+
+export function clearDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+  try {
+    window.localStorage.removeItem('mathspcb_drive_token');
+  } catch {
+    // ignore
+  }
+  notifyDriveTokenListeners(null);
+}
+
 export function initAuth(
   onAuthChange: (user: User | null, driveToken: string | null) => void
 ) {
-  return onAuthStateChanged(auth, (user) => {
+  const driveListener = (token: string | null) => {
+    if (!isSigningIn) {
+      onAuthChange(auth.currentUser, auth.currentUser ? token : null);
+    }
+  };
+  driveTokenListeners.add(driveListener);
+
+  const unsubAuth = onAuthStateChanged(auth, (user) => {
+    if (!user) {
+      onAuthChange(null, null);
+      return;
+    }
     const token = cachedDriveAccessToken || (function() {
       try {
         return window.localStorage.getItem('mathspcb_drive_token');
@@ -113,14 +140,15 @@ export function initAuth(
       }
     })();
     cachedDriveAccessToken = token;
-    if (!user) {
-      onAuthChange(null, token);
-      return;
-    }
     if (!isSigningIn) {
       onAuthChange(user, token);
     }
   });
+
+  return () => {
+    driveTokenListeners.delete(driveListener);
+    unsubAuth();
+  };
 }
 
 export async function googleSignIn(): Promise<{ user: User; accessToken: string }> {
@@ -133,6 +161,8 @@ export async function googleSignIn(): Promise<{ user: User; accessToken: string 
     try {
       if (token) {
         window.localStorage.setItem('mathspcb_drive_token', token);
+      } else {
+        window.localStorage.removeItem('mathspcb_drive_token');
       }
     } catch {
       // ignore
@@ -160,11 +190,6 @@ export async function getFirebaseIdToken(): Promise<string | null> {
 }
 
 export async function signOutGoogle(): Promise<void> {
-  cachedDriveAccessToken = null;
-  try {
-    window.localStorage.removeItem('mathspcb_drive_token');
-  } catch {
-    // ignore
-  }
+  clearDriveAccessToken();
   await auth.signOut();
 }

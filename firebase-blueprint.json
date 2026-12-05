@@ -246,6 +246,14 @@
           "type": "string",
           "enum": ["Odd", "Even", ""]
         },
+        "academicLevel": {
+          "type": "string",
+          "enum": ["UG", "PG", ""]
+        },
+        "ugTrack": {
+          "type": "string",
+          "enum": ["NEP", "AEDP", ""]
+        },
         "professorName": {
           "type": "string",
           "minLength": 2,
@@ -429,7 +437,7 @@
         },
         "courseType": {
           "type": "string",
-          "enum": ["MAJOR", "MINOR", "SEC", "MDC"]
+          "enum": ["MAJOR", "MINOR", "SEC", "MDC", ""]
         },
         "paperCode": {
           "type": "string",
@@ -445,6 +453,14 @@
           "type": "string",
           "minLength": 3,
           "maxLength": 210
+        },
+        "driveFolderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveFolderUrl": {
+          "type": "string",
+          "maxLength": 512
         },
         "status": {
           "type": "string",
@@ -480,6 +496,41 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AcademicProfessor": {
+      "title": "AcademicProfessor",
+      "description": "Faculty member record configured by Admin for student assignment selection.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "department": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["name", "department", "createdByUid", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -506,6 +557,10 @@
     "/submissions/{submissionId}": {
       "schema": { "$ref": "#/entities/AssignmentSubmission" },
       "description": "Student assignment and report PDF submissions."
+    },
+    "/professors/{professorId}": {
+      "schema": { "$ref": "#/entities/AcademicProfessor" },
+      "description": "Faculty directory managed by Admin."
     },
     "/driveConfig/{configId}": {
       "schema": { "$ref": "#/entities/DriveConfiguration" },

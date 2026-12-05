@@ -68,7 +68,7 @@ export interface AcademicSemester {
   sessionName: string;
   name: string;
   semesterParity?: SemesterParity;
-  academicLevel: AcademicLevel;
+  academicLevel?: AcademicLevel;
   ugTrack?: UgTrack | '';
   status: 'active' | 'closed';
   driveFolderId: string;
@@ -85,14 +85,14 @@ export interface AcademicPaper {
   sessionName: string;
   semesterName: string;
   semesterParity: SemesterParity;
-  academicLevel: AcademicLevel;
+  academicLevel?: AcademicLevel;
   ugTrack?: UgTrack | '';
-  courseType: CourseType;
+  courseType: CourseType | '';
   paperCode: string;
   paperName: string;
   paperCodeAndName: string;
-  driveFolderId: string;
-  driveFolderUrl: string;
+  driveFolderId?: string;
+  driveFolderUrl?: string;
   status: 'active' | 'archived';
   createdByUid: string;
   createdAt: unknown;
@@ -109,7 +109,7 @@ export interface StudentRosterEntry {
   semesterId: string;
   sessionName: string;
   semesterName: string;
-  academicLevel: AcademicLevel;
+  academicLevel?: AcademicLevel;
   ugTrack?: UgTrack | '';
   department: string;
   createdByUid: string;
@@ -146,6 +146,16 @@ export interface AssignmentSubmission {
   driveWebViewLink: string;
   driveSyncStatus: DriveSyncStatus;
   status: SubmissionStatus;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface AcademicProfessor {
+  id: string;
+  name: string;
+  department: string;
+  email?: string;
+  createdByUid: string;
   createdAt: unknown;
   updatedAt: unknown;
 }

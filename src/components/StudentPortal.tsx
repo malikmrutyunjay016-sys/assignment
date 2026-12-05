@@ -37,6 +37,7 @@ import {
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   AcademicPaper,
+  AcademicProfessor,
   AcademicSemester,
   AcademicSession,
   AssignmentSubmission,
@@ -115,6 +116,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
   const [sessions, setSessions] = useState<AcademicSession[]>([]);
   const [semesters, setSemesters] = useState<AcademicSemester[]>([]);
   const [papers, setPapers] = useState<AcademicPaper[]>([]);
+  const [professors, setProfessors] = useState<AcademicProfessor[]>([]);
   const [receipts, setReceipts] = useState<StoredReceipt[]>(() => loadStoredReceipts());
   const [trackedSubsMap, setTrackedSubsMap] = useState<Record<string, AssignmentSubmission>>({});
   const [signedInSubs, setSignedInSubs] = useState<AssignmentSubmission[]>([]);
@@ -190,10 +192,21 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
       (err) => handleFirestoreError(err, OperationType.LIST, 'papers')
     );
 
+    const unsubProfessors = onSnapshot(
+      collection(db, 'professors'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AcademicProfessor);
+        list.sort((a, b) => a.name.localeCompare(b.name));
+        setProfessors(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'professors')
+    );
+
     return () => {
       unsubSessions();
       unsubSemesters();
       unsubPapers();
+      unsubProfessors();
     };
   }, []);
 
@@ -327,12 +340,25 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
     [papers, sessionId, semesterId]
   );
 
+  const selectedSemester = useMemo(
+    () => semesters.find((s) => s.id === semesterId),
+    [semesters, semesterId]
+  );
+  const isPgStudent = selectedSemester?.academicLevel === 'PG';
+
+  useEffect(() => {
+    if (isPgStudent) {
+      setSelectedCourseType('all');
+      setCourseType('');
+    }
+  }, [isPgStudent]);
+
   const filteredPapersForSemester = useMemo(
     () =>
-      selectedCourseType === 'all'
+      isPgStudent || selectedCourseType === 'all'
         ? availablePapersForSemester
         : availablePapersForSemester.filter((p) => p.courseType === selectedCourseType),
-    [availablePapersForSemester, selectedCourseType]
+    [availablePapersForSemester, selectedCourseType, isPgStudent]
   );
 
   useEffect(() => {
@@ -485,10 +511,10 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
       return 'Email address is too long.';
     }
     if (subject.trim().length < LIMITS.SUBJECT_MIN || subject.trim().length > LIMITS.SUBJECT_MAX) {
-      return 'Please enter the Subject / Paper Code and Name.';
+      return 'Please choose a configured paper.';
     }
     if (professorName.trim().length < LIMITS.PROFESSOR_MIN || professorName.trim().length > LIMITS.PROFESSOR_MAX) {
-      return 'Please enter the Professor name.';
+      return 'Please select a faculty member.';
     }
     if (!editingId && !processedPdf) {
       return 'Please upload and process a PDF document before submitting.';
@@ -532,6 +558,33 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
           ? targetSemester.semesterParity
           : '';
 
+      const matchedPaper =
+        availablePapersForSemester.find((p) => p.id === selectedPaperId) ||
+        availablePapersForSemester.find(
+          (p) => p.paperCodeAndName === subject.trim() || (paperCode.trim() && p.paperCode === paperCode.trim())
+        );
+
+      const resolvePaperDriveFolder = async (): Promise<string> => {
+        if (matchedPaper?.driveFolderId) {
+          return matchedPaper.driveFolderId;
+        }
+        let targetParentId = targetSemester.driveFolderId;
+        if (targetSemester.academicLevel !== 'PG') {
+          const courseCategory = courseType || matchedPaper?.courseType || 'MAJOR';
+          const categoryFolder = await ensureDriveFolder(courseCategory, targetParentId);
+          targetParentId = categoryFolder.id;
+        }
+        const pCode = (matchedPaper?.paperCode || paperCode.trim() || 'PAPER').trim();
+        const rawSubject = subject.trim();
+        const prefix = `${pCode} — `;
+        const pName =
+          matchedPaper?.paperName ||
+          (rawSubject.startsWith(prefix) ? rawSubject.slice(prefix.length).trim() : rawSubject) ||
+          'Subject';
+        const paperFolder = await ensureDriveFolder(`(${pCode}, ${pName})`, targetParentId);
+        return paperFolder.id;
+      };
+
       if (editingSubmission) {
         let driveFileId = editingSubmission.driveFileId;
         let driveFolderId = editingSubmission.driveFolderId;
@@ -555,23 +608,20 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
           wasCompressed = processedPdf.wasCompressed;
 
           if (canUploadDirectlyToCentralDrive) {
-            const courseCategory = courseType || 'MAJOR';
-            const categoryFolder = await ensureDriveFolder(courseCategory, targetSemester.driveFolderId);
-            const pCode = paperCode.trim() || 'PAPER';
-            const pName = subject.trim() || 'Subject';
-            const paperFolderName = `(${pCode}, ${pName})`;
-            const paperFolder = await ensureDriveFolder(paperFolderName, categoryFolder.id);
+            const paperFolderId = await resolvePaperDriveFolder();
 
             const driveRes = await uploadStagedToDrive({
               stagedFileId,
-              folderId: paperFolder.id,
+              folderId: paperFolderId,
               targetFileName: driveTargetName,
               studentEmail: normalizedEmail,
               existingDriveFileId:
-                editingSubmission.semesterId === targetSemester.id ? editingSubmission.driveFileId : undefined,
+                editingSubmission.semesterId === targetSemester.id && editingSubmission.driveFolderId === paperFolderId
+                  ? editingSubmission.driveFileId
+                  : undefined,
             });
             driveFileId = driveRes.driveFileId;
-            driveFolderId = paperFolder.id;
+            driveFolderId = paperFolderId;
             driveWebViewLink = driveRes.driveWebViewLink;
             driveSyncStatus = 'synced';
           } else {
@@ -636,21 +686,16 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
         let driveSyncStatus: 'synced' | 'pending_drive_sync' = 'pending_drive_sync';
 
         if (canUploadDirectlyToCentralDrive) {
-          const courseCategory = courseType || 'MAJOR';
-          const categoryFolder = await ensureDriveFolder(courseCategory, targetSemester.driveFolderId);
-          const pCode = paperCode.trim() || 'PAPER';
-          const pName = subject.trim() || 'Subject';
-          const paperFolderName = `(${pCode}, ${pName})`;
-          const paperFolder = await ensureDriveFolder(paperFolderName, categoryFolder.id);
+          const paperFolderId = await resolvePaperDriveFolder();
 
           const driveRes = await uploadStagedToDrive({
             stagedFileId: processedPdf.stagedFileId,
-            folderId: paperFolder.id,
+            folderId: paperFolderId,
             targetFileName: driveTargetName,
             studentEmail: normalizedEmail,
           });
           driveFileId = driveRes.driveFileId;
-          driveFolderId = paperFolder.id;
+          driveFolderId = paperFolderId;
           driveWebViewLink = driveRes.driveWebViewLink;
           driveSyncStatus = 'synced';
         }
@@ -839,7 +884,14 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
             <select
               id="sub-session"
               value={sessionId}
-              onChange={(e) => setSessionId(e.target.value)}
+              onChange={(e) => {
+                setSessionId(e.target.value);
+                setSelectedCourseType('all');
+                setSelectedPaperId('');
+                setCourseType('');
+                setPaperCode('');
+                setSubject('');
+              }}
               required
               className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
             >
@@ -859,7 +911,14 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
             <select
               id="sub-semester"
               value={semesterId}
-              onChange={(e) => setSemesterId(e.target.value)}
+              onChange={(e) => {
+                setSemesterId(e.target.value);
+                setSelectedCourseType('all');
+                setSelectedPaperId('');
+                setCourseType('');
+                setPaperCode('');
+                setSubject('');
+              }}
               required
               disabled={availableSemesters.length === 0}
               className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700 disabled:bg-slate-50"
@@ -957,8 +1016,8 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
           </div>
         </div>
 
-        {availablePapersForSemester.length > 0 && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-5 pt-1">
+        <div className={`grid grid-cols-1 ${isPgStudent ? 'md:grid-cols-1' : 'md:grid-cols-3'} gap-5 pt-1`}>
+          {!isPgStudent && (
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-course-type">
                 Course Category
@@ -966,13 +1025,16 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
               <select
                 id="sub-course-type"
                 value={selectedCourseType}
+                disabled={availablePapersForSemester.length === 0}
                 onChange={(e) => {
                   const nextCat = e.target.value as 'all' | CourseType;
                   setSelectedCourseType(nextCat);
                   setSelectedPaperId('');
+                  setPaperCode('');
+                  setSubject('');
                   setCourseType(nextCat === 'all' ? '' : nextCat);
                 }}
-                className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700 disabled:bg-slate-50"
               >
                 <option value="all">All Categories (MAJOR / MINOR / SEC / MDC)</option>
                 {COURSE_TYPES.map((ct) => (
@@ -982,74 +1044,76 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
                 ))}
               </select>
             </div>
+          )}
 
-            <div className="md:col-span-2">
-              <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-paper-select">
-                Select Paper Code & Name
-              </label>
-              <select
-                id="sub-paper-select"
-                value={selectedPaperId}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  setSelectedPaperId(nextId);
-                  const found = availablePapersForSemester.find((p) => p.id === nextId);
-                  if (found) {
-                    setSubject(found.paperCodeAndName);
-                    setCourseType(found.courseType);
-                    setPaperCode(found.paperCode);
-                  } else {
-                    setPaperCode('');
-                  }
-                }}
-                className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-              >
-                <option value="">Choose a configured paper (or type manually below)</option>
-                {filteredPapersForSemester.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    [{p.courseType}] {p.paperCodeAndName}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-subject">
-              Subject / Paper Code & Name *
+          <div className={isPgStudent ? 'md:col-span-1' : 'md:col-span-2'}>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-paper-select">
+              Configured Papers & Courses (Academic Level) *
             </label>
-            <input
-              id="sub-subject"
-              type="text"
+            <select
+              id="sub-paper-select"
               required
-              maxLength={LIMITS.SUBJECT_MAX}
-              value={subject}
+              disabled={availablePapersForSemester.length === 0 && !subject}
+              value={selectedPaperId || (subject ? '__legacy__' : '')}
               onChange={(e) => {
-                setSubject(e.target.value);
-                if (selectedPaperId) setSelectedPaperId('');
+                const nextId = e.target.value;
+                if (nextId === '__legacy__') return;
+                setSelectedPaperId(nextId);
+                const found = availablePapersForSemester.find((p) => p.id === nextId);
+                if (found) {
+                  setSubject(found.paperCodeAndName);
+                  setCourseType(found.courseType || '');
+                  setPaperCode(found.paperCode);
+                } else {
+                  setSubject('');
+                  setPaperCode('');
+                  setCourseType(selectedCourseType === 'all' ? '' : selectedCourseType);
+                }
               }}
-              placeholder="e.g. MATH-MJ-101 — Linear Algebra & Differential Equations"
-              className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-            />
+              className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700 disabled:bg-slate-50"
+            >
+              <option value="">
+                {availablePapersForSemester.length === 0
+                  ? 'No configured papers for this semester yet'
+                  : 'CHOOSE A CONFIGURED PAPER'}
+              </option>
+              {!selectedPaperId && subject && (
+                <option value="__legacy__">{subject}</option>
+              )}
+              {filteredPapersForSemester.map((p) => {
+                const levelStr = p.academicLevel ? `[${p.academicLevel}${p.ugTrack ? ` · ${p.ugTrack}` : ''}] ` : '';
+                const typeStr = p.courseType ? `[${p.courseType}] ` : '';
+                return (
+                  <option key={p.id} value={p.id}>
+                    {levelStr}{typeStr}{p.paperCodeAndName}
+                  </option>
+                );
+              })}
+            </select>
           </div>
+        </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-professor">
-              Professor Name *
-            </label>
-            <input
-              id="sub-professor"
-              type="text"
-              required
-              maxLength={LIMITS.PROFESSOR_MAX}
-              value={professorName}
-              onChange={(e) => setProfessorName(e.target.value)}
-              placeholder="e.g. Dr. R. K. Verma"
-              className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-            />
-          </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-professor">
+            Faculty Name *
+          </label>
+          <select
+            id="sub-professor"
+            required
+            value={professorName}
+            onChange={(e) => setProfessorName(e.target.value)}
+            className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+          >
+            <option value="">SELECT FACULTY</option>
+            {professorName && !professors.some((p) => p.name === professorName) && (
+              <option value={professorName}>{professorName}</option>
+            )}
+            {professors.map((p) => (
+              <option key={p.id} value={p.name}>
+                {p.name} ({p.department})
+              </option>
+            ))}
+          </select>
         </div>
 
         {/* PDF Upload & Automated 700 KB Compression */}

@@ -29,13 +29,14 @@ service cloud.firestore {
 
     function isVerifiedUser() {
       return isSignedIn()
+        && request.auth.token.email_verified == true
         && request.auth.token.email is string
         && request.auth.token.email.size() >= 3
         && request.auth.token.email.size() <= 256;
     }
 
     function isBootstrappedAdmin() {
-      return isSignedIn() && request.auth.token.email is string && (
+      return isVerifiedUser() && (
         request.auth.token.email == 'malikmrutyunjay016@gmail.com' ||
         request.auth.token.email == 'assignmentmathspcb@gmail.com' ||
         request.auth.token.email == 'MalikMrutyunjay016@gmail.com' ||
@@ -74,13 +75,13 @@ service cloud.firestore {
     }
 
     function isValidSemester(data) {
-      return data.keys().hasAll(['sessionId', 'sessionName', 'name', 'semesterParity', 'academicLevel', 'status', 'driveFolderId', 'driveFolderUrl', 'createdByUid', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll(['sessionId', 'sessionName', 'name', 'status', 'driveFolderId', 'driveFolderUrl', 'createdByUid', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['sessionId', 'sessionName', 'name', 'semesterParity', 'academicLevel', 'ugTrack', 'status', 'driveFolderId', 'driveFolderUrl', 'createdByUid', 'createdAt', 'updatedAt'])
         && isValidId(data.sessionId)
         && data.sessionName is string && data.sessionName.size() >= 2 && data.sessionName.size() <= 80
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
-        && data.semesterParity in ['Odd', 'Even']
-        && data.academicLevel in ['UG', 'PG']
+        && (!('semesterParity' in data) || data.semesterParity in ['Odd', 'Even'])
+        && (!('academicLevel' in data) || data.academicLevel in ['UG', 'PG'])
         && (!('ugTrack' in data) || data.ugTrack in ['NEP', 'AEDP', ''])
         && data.status in ['active', 'closed']
         && data.driveFolderId is string && data.driveFolderId.size() <= 128
@@ -93,9 +94,7 @@ service cloud.firestore {
     function isValidPaper(data) {
       return data.keys().hasAll([
           'sessionId', 'semesterId', 'sessionName', 'semesterName', 'semesterParity',
-          'academicLevel', 'ugTrack',
-          'courseType', 'paperCode', 'paperName', 'paperCodeAndName',
-          'driveFolderId', 'driveFolderUrl', 'status',
+          'courseType', 'paperCode', 'paperName', 'paperCodeAndName', 'status',
           'createdByUid', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
@@ -110,14 +109,14 @@ service cloud.firestore {
         && data.sessionName is string && data.sessionName.size() >= 2 && data.sessionName.size() <= 80
         && data.semesterName is string && data.semesterName.size() >= 2 && data.semesterName.size() <= 80
         && data.semesterParity in ['Odd', 'Even']
-        && data.academicLevel in ['UG', 'PG']
+        && (!('academicLevel' in data) || data.academicLevel in ['UG', 'PG'])
         && (!('ugTrack' in data) || data.ugTrack in ['NEP', 'AEDP', ''])
         && data.courseType in ['MAJOR', 'MINOR', 'SEC', 'MDC', '']
         && data.paperCode is string && data.paperCode.size() >= 1 && data.paperCode.size() <= 40
         && data.paperName is string && data.paperName.size() >= 2 && data.paperName.size() <= 160
         && data.paperCodeAndName is string && data.paperCodeAndName.size() >= 3 && data.paperCodeAndName.size() <= 210
-        && data.driveFolderId is string && data.driveFolderId.size() <= 128
-        && data.driveFolderUrl is string && data.driveFolderUrl.size() <= 512
+        && (!('driveFolderId' in data) || (data.driveFolderId is string && data.driveFolderId.size() <= 128))
+        && (!('driveFolderUrl' in data) || (data.driveFolderUrl is string && data.driveFolderUrl.size() <= 512))
         && data.status in ['active', 'archived']
         && isValidId(data.createdByUid)
         && data.createdAt is timestamp
@@ -153,6 +152,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerUid', 'ownerEmail', 'studentName', 'collegeRollNo', 'universityRollNo',
           'subject', 'courseType', 'paperCode', 'semesterParity',
+          'academicLevel', 'ugTrack',
           'professorName', 'documentType', 'sessionId', 'semesterId',
           'sessionName', 'semesterName', 'fileName', 'originalSizeBytes',
           'compressedSizeBytes', 'wasCompressed', 'stagedFileId', 'driveFileId',
@@ -168,6 +168,8 @@ service cloud.firestore {
         && (!('courseType' in data) || data.courseType in ['MAJOR', 'MINOR', 'SEC', 'MDC', ''])
         && (!('paperCode' in data) || (data.paperCode is string && data.paperCode.size() <= 40))
         && (!('semesterParity' in data) || data.semesterParity in ['Odd', 'Even', ''])
+        && (!('academicLevel' in data) || data.academicLevel in ['UG', 'PG', ''])
+        && (!('ugTrack' in data) || data.ugTrack in ['NEP', 'AEDP', ''])
         && data.professorName is string && data.professorName.size() >= 2 && data.professorName.size() <= 120
         && data.documentType in ['Assignment', 'Lab Report', 'Project Report', 'Term Paper']
         && isValidId(data.sessionId)
@@ -196,6 +198,17 @@ service cloud.firestore {
         && data.rootFolderUrl is string && data.rootFolderUrl.size() <= 512
         && data.connectedEmail is string && data.connectedEmail.size() >= 3 && data.connectedEmail.size() <= 256
         && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProfessor(data) {
+      return data.keys().hasAll(['name', 'department', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'department', 'email', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.department is string && data.department.size() <= 100
+        && (!('email' in data) || (data.email is string && data.email.size() <= 256))
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
@@ -231,6 +244,8 @@ service cloud.firestore {
       allow get: if isValidId(semesterId) && (isAdmin() || existing().status == 'active');
       allow list: if isBootstrappedAdmin() || existing().status == 'active';
       allow create: if isValidId(semesterId) && isAdmin() && isValidSemester(incoming())
+        && 'semesterParity' in incoming()
+        && 'academicLevel' in incoming()
         && incoming().createdByUid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -316,7 +331,7 @@ service cloud.firestore {
         && (
           // Tier 1: Admin action (review, finalize, Drive sync)
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'studentName', 'collegeRollNo', 'universityRollNo', 'ownerEmail', 'subject', 'courseType', 'paperCode', 'semesterParity', 'professorName',
+            'studentName', 'collegeRollNo', 'universityRollNo', 'ownerEmail', 'subject', 'courseType', 'paperCode', 'semesterParity', 'academicLevel', 'ugTrack', 'professorName',
             'documentType', 'sessionId', 'semesterId', 'sessionName', 'semesterName',
             'fileName', 'originalSizeBytes', 'compressedSizeBytes', 'wasCompressed',
             'stagedFileId', 'driveFileId', 'driveFolderId', 'driveWebViewLink',
@@ -333,7 +348,7 @@ service cloud.firestore {
             && incoming().driveFileId == existing().driveFileId
             && incoming().driveWebViewLink == existing().driveWebViewLink
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'studentName', 'collegeRollNo', 'universityRollNo', 'ownerEmail', 'subject', 'courseType', 'paperCode', 'semesterParity', 'professorName',
+              'studentName', 'collegeRollNo', 'universityRollNo', 'ownerEmail', 'subject', 'courseType', 'paperCode', 'semesterParity', 'academicLevel', 'ugTrack', 'professorName',
               'documentType', 'sessionId', 'semesterId', 'sessionName', 'semesterName',
               'fileName', 'originalSizeBytes', 'compressedSizeBytes', 'wasCompressed',
               'stagedFileId', 'driveFolderId',
@@ -345,6 +360,22 @@ service cloud.firestore {
         || (isVerifiedUser() && existing().ownerUid == request.auth.uid && existing().status != 'finalized')
         || (isHighEntropySubmissionId(submissionId) && existing().status != 'finalized')
       );
+    }
+
+    // Collection: professors (active catalog readable without student login)
+    match /professors/{professorId} {
+      allow get: if isValidId(professorId);
+      allow list: if true;
+      allow create: if isValidId(professorId) && isAdmin() && isValidProfessor(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(professorId) && isAdmin() && isValidProfessor(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'department', 'email', 'updatedAt']);
+      allow delete: if isValidId(professorId) && isAdmin();
     }
 
     // Collection: driveConfig

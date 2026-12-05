@@ -44,6 +44,7 @@ import {
   ACADEMIC_LEVELS,
   AcademicLevel,
   AcademicPaper,
+  AcademicProfessor,
   AcademicSemester,
   AcademicSession,
   AssignmentSubmission,
@@ -78,7 +79,7 @@ interface AdminPortalProps {
   onAdminLogout: () => void;
 }
 
-type AdminTab = 'sessions' | 'papers' | 'students' | 'submissions';
+type AdminTab = 'sessions' | 'papers' | 'students' | 'submissions' | 'professors';
 
 interface ParsedExcelStudent {
   name: string;
@@ -130,8 +131,16 @@ export function AdminPortal({
   const [papers, setPapers] = useState<AcademicPaper[]>([]);
   const [students, setStudents] = useState<StudentRosterEntry[]>([]);
   const [submissions, setSubmissions] = useState<AssignmentSubmission[]>([]);
+  const [professors, setProfessors] = useState<AcademicProfessor[]>([]);
   const [driveConfig, setDriveConfig] = useState<DriveConfiguration | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+
+  // Professor creation state
+  const [newProfName, setNewProfName] = useState('');
+  const [newProfDept, setNewProfDept] = useState('Mathematics & PCB');
+  const [newProfEmail, setNewProfEmail] = useState('');
+  const [creatingProf, setCreatingProf] = useState(false);
+  const [profSearch, setProfSearch] = useState('');
 
   // Session & Semester creation
   const [newSessionName, setNewSessionName] = useState('');
@@ -285,6 +294,16 @@ export function AdminPortal({
       (err) => handleFirestoreError(err, OperationType.LIST, 'submissions')
     );
 
+    const unsubProfessors = onSnapshot(
+      collection(db, 'professors'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AcademicProfessor);
+        list.sort((a, b) => a.name.localeCompare(b.name));
+        setProfessors(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'professors')
+    );
+
     const unsubDriveCfg = onSnapshot(
       doc(db, 'driveConfig', 'central'),
       (snap) => {
@@ -303,6 +322,7 @@ export function AdminPortal({
       unsubPapers();
       unsubStudents();
       unsubSubmissions();
+      unsubProfessors();
       unsubDriveCfg();
     };
   }, [adminToken, isFirebaseAdmin]);
@@ -967,6 +987,66 @@ export function AdminPortal({
     }
   };
 
+  const handleCreateProfessor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const name = newProfName.trim();
+    const department = newProfDept.trim() || 'Mathematics & PCB';
+    const email = newProfEmail.trim().toLowerCase();
+
+    if (name.length < 2 || name.length > 120) {
+      setFeedback({ kind: 'error', text: 'Professor name must be 2–120 characters.' });
+      return;
+    }
+
+    setCreatingProf(true);
+    setFeedback(null);
+    try {
+      const ref = doc(collection(db, 'professors'));
+      try {
+        await setDoc(ref, {
+          name,
+          department,
+          email,
+          createdByUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `professors/${ref.id}`);
+      }
+      setNewProfName('');
+      setNewProfEmail('');
+      setFeedback({ kind: 'success', text: `Added professor "${name}".` });
+    } catch (err: unknown) {
+      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Failed to add professor.' });
+    } finally {
+      setCreatingProf(false);
+    }
+  };
+
+  const handleDeleteProfessor = async (prof: AcademicProfessor) => {
+    setConfirmState({
+      open: true,
+      title: 'Delete Professor',
+      description: `Are you sure you want to remove professor "${prof.name}"?`,
+      confirmLabel: 'Delete',
+      destructive: true,
+      onConfirm: async () => {
+        try {
+          try {
+            await deleteDoc(doc(db, 'professors', prof.id));
+          } catch (err) {
+            handleFirestoreError(err, OperationType.DELETE, `professors/${prof.id}`);
+          }
+          setFeedback({ kind: 'success', text: `Removed professor "${prof.name}".` });
+        } catch (err: unknown) {
+          setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Failed to delete professor.' });
+        }
+      },
+    });
+  };
+
   const handleAddManualStudent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
@@ -1024,20 +1104,35 @@ export function AdminPortal({
       throw new Error('Target semester no longer exists.');
     }
 
-    const semesterFolderId = targetSemester.driveFolderId || (await provisionSemesterFolder(targetSemester));
-    const isPg = targetSemester.academicLevel === 'PG';
-    let targetParentFolderId = semesterFolderId;
-    if (!isPg) {
-      const courseCategory = sub.courseType || 'MAJOR';
-      const categoryFolder = await ensureDriveFolder(courseCategory, semesterFolderId);
-      targetParentFolderId = categoryFolder.id;
-    }
+    const matchedPaper = papers.find(
+      (p) =>
+        p.sessionId === sub.sessionId &&
+        p.semesterId === sub.semesterId &&
+        (p.paperCodeAndName === sub.subject || (sub.paperCode && p.paperCode === sub.paperCode))
+    );
 
-    const pCode = sub.paperCode || 'PAPER';
-    const pName = sub.subject || 'Subject';
-    const paperFolderName = `(${pCode}, ${pName})`;
-    const paperFolder = await ensureDriveFolder(paperFolderName, targetParentFolderId);
-    const folderId = paperFolder.id;
+    let folderId = matchedPaper?.driveFolderId || '';
+    if (!folderId) {
+      const semesterFolderId = targetSemester.driveFolderId || (await provisionSemesterFolder(targetSemester));
+      const isPg = targetSemester.academicLevel === 'PG';
+      let targetParentFolderId = semesterFolderId;
+      if (!isPg) {
+        const courseCategory = sub.courseType || matchedPaper?.courseType || 'MAJOR';
+        const categoryFolder = await ensureDriveFolder(courseCategory, semesterFolderId);
+        targetParentFolderId = categoryFolder.id;
+      }
+
+      const pCode = (matchedPaper?.paperCode || sub.paperCode || 'PAPER').trim();
+      const rawSubject = (sub.subject || '').trim();
+      const prefix = `${pCode} — `;
+      const pName =
+        matchedPaper?.paperName ||
+        (rawSubject.startsWith(prefix) ? rawSubject.slice(prefix.length).trim() : rawSubject) ||
+        'Subject';
+      const paperFolderName = `(${pCode}, ${pName})`;
+      const paperFolder = await ensureDriveFolder(paperFolderName, targetParentFolderId);
+      folderId = paperFolder.id;
+    }
 
     const cleanRoll = sub.collegeRollNo.replace(/[^a-zA-Z0-9_-]/g, '_');
     const cleanSubj = sub.subject.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -1508,6 +1603,15 @@ export function AdminPortal({
           >
             Submissions ({submissions.length})
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('professors')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === 'professors' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Professors ({professors.length})
+          </button>
         </div>
 
         <div className="flex items-center gap-4 text-xs text-slate-600 font-mono tabular-nums">
@@ -1697,7 +1801,7 @@ export function AdminPortal({
                     <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-600">
                       <th className="py-2.5 px-4">Session</th>
                       <th className="py-2.5 px-4">Semester</th>
-                      <th className="py-2.5 px-4">Odd / Even</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">Odd / Even Semester</th>
                       <th className="py-2.5 px-4">Academic Level</th>
                       <th className="py-2.5 px-4">Status</th>
                       <th className="py-2.5 px-4">Google Drive Folder</th>
@@ -1727,9 +1831,9 @@ export function AdminPortal({
                                   handleFirestoreError(err, OperationType.UPDATE, `semesters/${sem.id}`);
                                 }
                               }}
-                              className="h-7 px-2 text-xs bg-white border border-slate-300 rounded-md text-slate-800"
+                              className="h-8 px-2.5 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-800 shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700 cursor-pointer"
                             >
-                              {!sem.semesterParity && <option value="">Unset</option>}
+                              {!sem.semesterParity && <option value="">Select Odd / Even</option>}
                               <option value="Odd">Odd Semester</option>
                               <option value="Even">Even Semester</option>
                             </select>
@@ -1837,6 +1941,7 @@ export function AdminPortal({
                         <tr key={s.id} className="bg-slate-50/40 text-xs text-slate-600">
                           <td className="py-2.5 px-4 font-medium text-slate-900">{s.name}</td>
                           <td className="py-2.5 px-4 italic">No semesters added yet</td>
+                          <td className="py-2.5 px-4">—</td>
                           <td className="py-2.5 px-4">—</td>
                           <td className="py-2.5 px-4">{s.status}</td>
                           <td className="py-2.5 px-4 font-mono">{s.driveFolderId || 'Not provisioned'}</td>
@@ -2065,6 +2170,7 @@ export function AdminPortal({
                     <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-600">
                       <th className="py-2.5 px-4">Paper Code & Name</th>
                       <th className="py-2.5 px-4">Category</th>
+                      <th className="py-2.5 px-4">Academic Level</th>
                       <th className="py-2.5 px-4">Session & Semester</th>
                       <th className="py-2.5 px-4">Status</th>
                       <th className="py-2.5 px-4 text-right">Actions</th>
@@ -2079,7 +2185,13 @@ export function AdminPortal({
                           <span className="text-slate-800">{p.paperName}</span>
                         </td>
                         <td className="py-3 px-4 text-xs font-semibold tracking-wide text-blue-800">
-                          {p.courseType}
+                          {p.courseType || '—'}
+                        </td>
+                        <td className="py-3 px-4 text-xs font-medium text-slate-800">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-800">
+                            {p.academicLevel || 'UG'}
+                            {p.academicLevel === 'UG' && p.ugTrack ? ` (${p.ugTrack})` : ''}
+                          </span>
                         </td>
                         <td className="py-3 px-4 text-xs text-slate-700">
                           {p.sessionName} · {p.semesterName} · {p.semesterParity}
@@ -2096,7 +2208,7 @@ export function AdminPortal({
                               setConfirmState({
                                 open: true,
                                 title: `${p.status === 'active' ? 'Archive' : 'Activate'} Paper?`,
-                                description: `Change "${p.paperCodeAndName}" (${p.courseType}) status to ${
+                                description: `Change "${p.paperCodeAndName}"${p.courseType ? ` (${p.courseType})` : ''} status to ${
                                   p.status === 'active' ? 'archived' : 'active'
                                 }?`,
                                 confirmLabel: 'Update Status',
@@ -2122,7 +2234,7 @@ export function AdminPortal({
                               setConfirmState({
                                 open: true,
                                 title: 'Delete Paper?',
-                                description: `Permanently delete "${p.paperCodeAndName}" (${p.courseType})?`,
+                                description: `Permanently delete "${p.paperCodeAndName}"${p.courseType ? ` (${p.courseType})` : ''}?`,
                                 confirmLabel: 'Delete',
                                 destructive: true,
                                 onConfirm: async () => {
@@ -2622,6 +2734,135 @@ export function AdminPortal({
                         </td>
                       </tr>
                     ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'professors' && (
+        <div className="space-y-6">
+          <form onSubmit={handleCreateProfessor} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">Add Professor</h2>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Register professors for department assignments and student portal selection.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="prof-name">
+                  Professor Name *
+                </label>
+                <input
+                  id="prof-name"
+                  type="text"
+                  required
+                  maxLength={120}
+                  value={newProfName}
+                  onChange={(e) => setNewProfName(e.target.value)}
+                  placeholder="e.g. Dr. R. K. Verma"
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="prof-dept">
+                  Department *
+                </label>
+                <input
+                  id="prof-dept"
+                  type="text"
+                  required
+                  maxLength={100}
+                  value={newProfDept}
+                  onChange={(e) => setNewProfDept(e.target.value)}
+                  placeholder="e.g. Mathematics & PCB"
+                  className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                />
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="flex-1">
+                  <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="prof-email">
+                    Email (Optional)
+                  </label>
+                  <input
+                    id="prof-email"
+                    type="email"
+                    maxLength={256}
+                    value={newProfEmail}
+                    onChange={(e) => setNewProfEmail(e.target.value)}
+                    placeholder="e.g. rkverma@example.com"
+                    className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={creatingProf}
+                  className="inline-flex items-center gap-1.5 px-4 h-9 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer disabled:opacity-60 whitespace-nowrap self-end"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {creatingProf ? 'Adding...' : 'Add Professor'}
+                </button>
+              </div>
+            </div>
+          </form>
+
+          {/* Professors Ledger */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-4 flex-wrap">
+              <h3 className="text-sm font-semibold text-slate-900">Registered Professors ({professors.length})</h3>
+              <div className="relative w-64">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={profSearch}
+                  onChange={(e) => setProfSearch(e.target.value)}
+                  placeholder="Search professors..."
+                  className="w-full h-9 pl-9 pr-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-700"
+                />
+              </div>
+            </div>
+            {professors.length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                No professors registered yet. Add a professor above.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-600">
+                      <th className="py-2.5 px-4">Name</th>
+                      <th className="py-2.5 px-4">Department</th>
+                      <th className="py-2.5 px-4">Email</th>
+                      <th className="py-2.5 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 text-sm">
+                    {professors
+                      .filter((p) => {
+                        const q = profSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        return p.name.toLowerCase().includes(q) || p.department.toLowerCase().includes(q) || (p.email || '').toLowerCase().includes(q);
+                      })
+                      .map((p) => (
+                        <tr key={p.id} className="hover:bg-slate-50/70">
+                          <td className="py-3 px-4 font-medium text-slate-900">{p.name}</td>
+                          <td className="py-3 px-4 text-slate-700">{p.department}</td>
+                          <td className="py-3 px-4 text-slate-600 font-mono text-xs">{p.email || '—'}</td>
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteProfessor(p)}
+                              title="Delete professor"
+                              className="p-1.5 text-slate-600 hover:text-red-700 hover:bg-red-50 rounded-md cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
                   </tbody>
                 </table>
               </div>
