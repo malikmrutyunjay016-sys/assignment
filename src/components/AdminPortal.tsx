@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   deleteDoc,
@@ -12,7 +12,9 @@ import {
 import { User } from 'firebase/auth';
 import ExcelJS from 'exceljs';
 import {
+  AlertTriangle,
   CheckCircle2,
+  CloudDownload,
   CloudUpload,
   Download,
   ExternalLink,
@@ -40,6 +42,7 @@ import {
   loginAdminWithGoogle,
   registerAdminWithKeyword,
   setupAdminCredentials,
+  syncFilesFromDrive,
   uploadStagedToDrive,
 } from '../lib/api';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
@@ -51,6 +54,7 @@ import {
   AcademicSemester,
   AcademicSession,
   AssignmentSubmission,
+  buildDriveFileName,
   CENTRAL_DRIVE_EMAIL,
   CENTRAL_DRIVE_ROOT_FOLDER,
   COURSE_TYPES,
@@ -140,7 +144,7 @@ export function AdminPortal({
   const [submissions, setSubmissions] = useState<AssignmentSubmission[]>([]);
   const [professors, setProfessors] = useState<AcademicProfessor[]>([]);
   const [driveConfig, setDriveConfig] = useState<DriveConfiguration | null>(null);
-  const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'success' | 'error' | 'warning'; text: string } | null>(null);
 
   // Professor creation state
   const [newProfName, setNewProfName] = useState('');
@@ -161,6 +165,22 @@ export function AdminPortal({
   const [newSemUgTrack, setNewSemUgTrack] = useState<UgTrack>('NEP');
   const [creatingSemester, setCreatingSemester] = useState(false);
   const [syncingDrive, setSyncingDrive] = useState(false);
+  const [autoSyncDrive, setAutoSyncDrive] = useState(true);
+  const [syncingFromDrive, setSyncingFromDrive] = useState(false);
+  const [lastDriveSyncAt, setLastDriveSyncAt] = useState<string | null>(null);
+  const [missingDriveReadScope, setMissingDriveReadScope] = useState(false);
+  const [submissionsLoaded, setSubmissionsLoaded] = useState(false);
+  const syncingFromDriveRef = useRef(false);
+  const initialDriveAutoSyncedRef = useRef(false);
+  const lastSyncEpochRef = useRef(0);
+  const latestDataRef = useRef({
+    sessions,
+    semesters,
+    papers,
+    students,
+    submissions,
+    driveConfig,
+  });
 
   // Course Papers (Major/Minor/SEC/MDC + Paper Code & Name)
   const [newPaperSessionId, setNewPaperSessionId] = useState('');
@@ -236,6 +256,17 @@ export function AdminPortal({
 
   const isFirebaseAdmin = Boolean(user && user.emailVerified && isBootstrappedAdminEmail(user.email));
 
+  useEffect(() => {
+    latestDataRef.current = {
+      sessions,
+      semesters,
+      papers,
+      students,
+      submissions,
+      driveConfig,
+    };
+  }, [sessions, semesters, papers, students, submissions, driveConfig]);
+
   // Subscribe to Firestore collections only when both Admin credentials AND Firebase Admin Google Auth are active
   useEffect(() => {
     if (!adminToken || !isFirebaseAdmin) {
@@ -246,6 +277,8 @@ export function AdminPortal({
       setSubmissions([]);
       setProfessors([]);
       setDriveConfig(null);
+      setSubmissionsLoaded(false);
+      initialDriveAutoSyncedRef.current = false;
       return;
     }
 
@@ -299,6 +332,7 @@ export function AdminPortal({
           return tB - tA;
         });
         setSubmissions(list);
+        setSubmissionsLoaded(true);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'submissions')
     );
@@ -397,6 +431,124 @@ export function AdminPortal({
     () => submissions.filter((s) => s.driveSyncStatus === 'pending_drive_sync').length,
     [submissions]
   );
+
+  const folderCatalogDedup = useMemo(() => {
+    const semRefCounts = new Map<string, number>();
+    const sessionRefCounts = new Map<string, number>();
+    for (const p of papers) {
+      semRefCounts.set(p.semesterId, (semRefCounts.get(p.semesterId) || 0) + 1);
+      sessionRefCounts.set(p.sessionId, (sessionRefCounts.get(p.sessionId) || 0) + 1);
+    }
+    for (const sub of submissions) {
+      semRefCounts.set(sub.semesterId, (semRefCounts.get(sub.semesterId) || 0) + 1);
+      sessionRefCounts.set(sub.sessionId, (sessionRefCounts.get(sub.sessionId) || 0) + 1);
+    }
+    for (const st of students) {
+      semRefCounts.set(st.semesterId, (semRefCounts.get(st.semesterId) || 0) + 1);
+      sessionRefCounts.set(st.sessionId, (sessionRefCounts.get(st.sessionId) || 0) + 1);
+    }
+    for (const sem of semesters) {
+      sessionRefCounts.set(sem.sessionId, (sessionRefCounts.get(sem.sessionId) || 0) + 1);
+    }
+
+    // Deduplicate semesters (same Drive folder ID OR same Session + Semester Name + Term + Level + Track)
+    const scoredSemesters = [...semesters].sort((a, b) => {
+      const scoreA =
+        (semRefCounts.get(a.id) || 0) * 1000 +
+        (a.driveFolderId ? 100 : 0) +
+        (a.status === 'active' ? 10 : 0);
+      const scoreB =
+        (semRefCounts.get(b.id) || 0) * 1000 +
+        (b.driveFolderId ? 100 : 0) +
+        (b.status === 'active' ? 10 : 0);
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return a.id.localeCompare(b.id);
+    });
+
+    const uniqueSemesters: AcademicSemester[] = [];
+    const duplicateSemesters: Array<{ duplicate: AcademicSemester; canonical: AcademicSemester }> = [];
+    const canonicalByFolderId = new Map<string, AcademicSemester>();
+    const canonicalByLogicalKey = new Map<string, AcademicSemester>();
+
+    for (const sem of scoredSemesters) {
+      const folderKey = (sem.driveFolderId || '').trim();
+      const level = sem.academicLevel || 'UG';
+      const track = level === 'UG' ? (sem.ugTrack || '') : '';
+      const logicalKey = [
+        sem.sessionName.trim().toLowerCase(),
+        sem.name.trim().toLowerCase(),
+        (sem.semesterParity || 'Odd').toLowerCase(),
+        level.toLowerCase(),
+        track.toLowerCase(),
+      ].join('|');
+
+      const existingCanonical =
+        (folderKey ? canonicalByFolderId.get(folderKey) : undefined) ||
+        canonicalByLogicalKey.get(logicalKey);
+
+      if (existingCanonical) {
+        duplicateSemesters.push({ duplicate: sem, canonical: existingCanonical });
+      } else {
+        uniqueSemesters.push(sem);
+        if (folderKey) canonicalByFolderId.set(folderKey, sem);
+        canonicalByLogicalKey.set(logicalKey, sem);
+      }
+    }
+
+    uniqueSemesters.sort(
+      (a, b) => a.sessionName.localeCompare(b.sessionName) || a.name.localeCompare(b.name)
+    );
+
+    // Deduplicate sessions (same Drive folder ID OR same normalized session name)
+    const scoredSessions = [...sessions].sort((a, b) => {
+      const scoreA =
+        (sessionRefCounts.get(a.id) || 0) * 1000 +
+        (a.driveFolderId ? 100 : 0) +
+        (a.status === 'active' ? 10 : 0);
+      const scoreB =
+        (sessionRefCounts.get(b.id) || 0) * 1000 +
+        (b.driveFolderId ? 100 : 0) +
+        (b.status === 'active' ? 10 : 0);
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return a.id.localeCompare(b.id);
+    });
+
+    const uniqueSessions: AcademicSession[] = [];
+    const duplicateSessions: Array<{ duplicate: AcademicSession; canonical: AcademicSession }> = [];
+    const sessionByFolderId = new Map<string, AcademicSession>();
+    const sessionByName = new Map<string, AcademicSession>();
+
+    for (const s of scoredSessions) {
+      const folderKey = (s.driveFolderId || '').trim();
+      const nameKey = s.name.trim().toLowerCase();
+      const existingCanonical =
+        (folderKey ? sessionByFolderId.get(folderKey) : undefined) || sessionByName.get(nameKey);
+      if (existingCanonical) {
+        duplicateSessions.push({ duplicate: s, canonical: existingCanonical });
+      } else {
+        uniqueSessions.push(s);
+        if (folderKey) sessionByFolderId.set(folderKey, s);
+        sessionByName.set(nameKey, s);
+      }
+    }
+
+    uniqueSessions.sort((a, b) => a.name.localeCompare(b.name));
+
+    const semesterSessionIds = new Set(uniqueSemesters.map((sem) => sem.sessionId));
+    const semesterSessionNames = new Set(uniqueSemesters.map((sem) => sem.sessionName.trim().toLowerCase()));
+    const uniqueStandaloneSessions = uniqueSessions.filter(
+      (s) => !semesterSessionIds.has(s.id) && !semesterSessionNames.has(s.name.trim().toLowerCase())
+    );
+
+    return {
+      uniqueSessions,
+      duplicateSessions,
+      uniqueSemesters,
+      duplicateSemesters,
+      uniqueStandaloneSessions,
+      duplicateCount: duplicateSemesters.length + duplicateSessions.length,
+    };
+  }, [sessions, semesters, papers, submissions, students]);
 
   const filteredStudents = useMemo(() => {
     const q = studentSearch.trim().toLowerCase();
@@ -585,6 +737,19 @@ export function AdminPortal({
       return;
     }
 
+    const existingSession = sessions.find(
+      (s) =>
+        s.name.trim().toLowerCase() === name.toLowerCase() ||
+        s.code.trim().toLowerCase() === rawCode.toLowerCase()
+    );
+    if (existingSession) {
+      setFeedback({
+        kind: 'warning',
+        text: `Warning: file already exist — Academic session "${existingSession.name}" already exists.`,
+      });
+      return;
+    }
+
     setCreatingSession(true);
     setFeedback(null);
     try {
@@ -595,6 +760,15 @@ export function AdminPortal({
         const folder = await ensureDriveFolder(`Session ${name}`, rootId);
         driveFolderId = folder.id;
         driveFolderUrl = folder.webViewLink;
+
+        const sameFolderSession = sessions.find((s) => s.driveFolderId && s.driveFolderId === driveFolderId);
+        if (sameFolderSession) {
+          setFeedback({
+            kind: 'warning',
+            text: `Warning: file already exist — Drive folder for session "${sameFolderSession.name}" is already configured.`,
+          });
+          return;
+        }
       }
 
       const ref = doc(collection(db, 'sessions'));
@@ -644,6 +818,29 @@ export function AdminPortal({
 
     const effectiveUgTrack = newSemAcademicLevel === 'UG' ? newSemUgTrack : '';
 
+    const existingSemester = semesters.find((sem) => {
+      const sameSession =
+        sem.sessionId === parentSession.id ||
+        sem.sessionName.trim().toLowerCase() === parentSession.name.trim().toLowerCase();
+      if (!sameSession) return false;
+      const semLevel = sem.academicLevel || 'UG';
+      const semTrack = semLevel === 'UG' ? (sem.ugTrack || '') : '';
+      const semParity = sem.semesterParity || 'Odd';
+      return (
+        sem.name.trim().toLowerCase() === name.toLowerCase() &&
+        semParity === newSemParity &&
+        semLevel === newSemAcademicLevel &&
+        semTrack === effectiveUgTrack
+      );
+    });
+    if (existingSemester) {
+      setFeedback({
+        kind: 'warning',
+        text: `Warning: file already exist — "${name}" already exists under "${parentSession.name}".`,
+      });
+      return;
+    }
+
     setCreatingSemester(true);
     setFeedback(null);
     try {
@@ -664,6 +861,17 @@ export function AdminPortal({
         const folder = await ensureDriveFolder(name, targetParentId);
         driveFolderId = folder.id;
         driveFolderUrl = folder.webViewLink;
+
+        const sameFolderSemester = semesters.find(
+          (sem) => sem.driveFolderId && sem.driveFolderId === driveFolderId
+        );
+        if (sameFolderSemester) {
+          setFeedback({
+            kind: 'warning',
+            text: `Warning: file already exist — Drive folder for "${sameFolderSemester.name}" is already configured.`,
+          });
+          return;
+        }
       }
 
       const ref = doc(collection(db, 'semesters'));
@@ -701,6 +909,110 @@ export function AdminPortal({
     }
   };
 
+  const handleCleanupDuplicateFolders = async () => {
+    const { duplicateSemesters, duplicateSessions } = folderCatalogDedup;
+    if (duplicateSemesters.length === 0 && duplicateSessions.length === 0) return;
+
+    const batch = writeBatch(db);
+    let opCount = 0;
+    const MAX_BATCH_OPS = 450;
+
+    for (const { duplicate, canonical } of duplicateSemesters) {
+      for (const p of papers) {
+        if (p.semesterId === duplicate.id && opCount < MAX_BATCH_OPS) {
+          batch.update(doc(db, 'papers', p.id), {
+            semesterId: canonical.id,
+            semesterName: canonical.name,
+            updatedAt: serverTimestamp(),
+          });
+          opCount += 1;
+        }
+      }
+      for (const st of students) {
+        if (st.semesterId === duplicate.id && opCount < MAX_BATCH_OPS) {
+          batch.update(doc(db, 'students', st.id), {
+            semesterId: canonical.id,
+            semesterName: canonical.name,
+            updatedAt: serverTimestamp(),
+          });
+          opCount += 1;
+        }
+      }
+      for (const sub of submissions) {
+        if (sub.semesterId === duplicate.id && opCount < MAX_BATCH_OPS) {
+          batch.update(doc(db, 'submissions', sub.id), {
+            semesterId: canonical.id,
+            semesterName: canonical.name,
+            updatedAt: serverTimestamp(),
+          });
+          opCount += 1;
+        }
+      }
+      if (opCount < MAX_BATCH_OPS) {
+        batch.delete(doc(db, 'semesters', duplicate.id));
+        opCount += 1;
+      }
+    }
+
+    for (const { duplicate, canonical } of duplicateSessions) {
+      for (const sem of semesters) {
+        if (sem.sessionId === duplicate.id && !duplicateSemesters.some((d) => d.duplicate.id === sem.id) && opCount < MAX_BATCH_OPS) {
+          batch.update(doc(db, 'semesters', sem.id), {
+            sessionId: canonical.id,
+            sessionName: canonical.name,
+            updatedAt: serverTimestamp(),
+          });
+          opCount += 1;
+        }
+      }
+      for (const p of papers) {
+        if (p.sessionId === duplicate.id && opCount < MAX_BATCH_OPS) {
+          batch.update(doc(db, 'papers', p.id), {
+            sessionId: canonical.id,
+            sessionName: canonical.name,
+            updatedAt: serverTimestamp(),
+          });
+          opCount += 1;
+        }
+      }
+      for (const st of students) {
+        if (st.sessionId === duplicate.id && opCount < MAX_BATCH_OPS) {
+          batch.update(doc(db, 'students', st.id), {
+            sessionId: canonical.id,
+            sessionName: canonical.name,
+            updatedAt: serverTimestamp(),
+          });
+          opCount += 1;
+        }
+      }
+      for (const sub of submissions) {
+        if (sub.sessionId === duplicate.id && opCount < MAX_BATCH_OPS) {
+          batch.update(doc(db, 'submissions', sub.id), {
+            sessionId: canonical.id,
+            sessionName: canonical.name,
+            updatedAt: serverTimestamp(),
+          });
+          opCount += 1;
+        }
+      }
+      if (opCount < MAX_BATCH_OPS) {
+        batch.delete(doc(db, 'sessions', duplicate.id));
+        opCount += 1;
+      }
+    }
+
+    try {
+      await batch.commit();
+      const totalRemoved = duplicateSemesters.length + duplicateSessions.length;
+      setFeedback({
+        kind: 'success',
+        text: `Removed ${totalRemoved} duplicate ${totalRemoved === 1 ? 'folder entry' : 'folder entries'} from Firestore.`,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, 'semesters');
+    }
+  };
+
   // ============================================
   // COURSE PAPERS (MAJOR / MINOR / SEC / MDC)
   // ============================================
@@ -730,6 +1042,22 @@ export function AdminPortal({
     const paperCodeAndName = `${code} — ${title}`.slice(0, LIMITS.PAPER_COMBINED_MAX);
     const semesterParity: SemesterParity = parentSemester.semesterParity === 'Even' ? 'Even' : 'Odd';
 
+    const existingPaper = papers.find(
+      (p) =>
+        p.sessionId === parentSession.id &&
+        p.semesterId === parentSemester.id &&
+        (p.courseType || '') === paperCourseType &&
+        (p.paperCode.trim().toLowerCase() === code.toLowerCase() ||
+          p.paperName.trim().toLowerCase() === title.toLowerCase())
+    );
+    if (existingPaper) {
+      setFeedback({
+        kind: 'warning',
+        text: `Warning: file already exist — Paper "${existingPaper.paperCodeAndName}" already exists in this folder.`,
+      });
+      return;
+    }
+
     setCreatingPaper(true);
     setFeedback(null);
     try {
@@ -746,6 +1074,15 @@ export function AdminPortal({
         const paperFolder = await ensureDriveFolder(paperFolderName, targetParentId);
         driveFolderId = paperFolder.id;
         driveFolderUrl = paperFolder.webViewLink;
+
+        const sameFolderPaper = papers.find((p) => p.driveFolderId && p.driveFolderId === driveFolderId);
+        if (sameFolderPaper) {
+          setFeedback({
+            kind: 'warning',
+            text: `Warning: file already exist — Drive folder for "${sameFolderPaper.paperCodeAndName}" already exists.`,
+          });
+          return;
+        }
       }
 
       const ref = doc(collection(db, 'papers'));
@@ -1159,9 +1496,40 @@ export function AdminPortal({
       folderId = paperFolder.id;
     }
 
-    const cleanRoll = sub.collegeRollNo.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const cleanSubj = sub.subject.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const targetFileName = `${cleanRoll}_${cleanSubj}_${sub.fileName}`.slice(0, LIMITS.FILE_NAME_MAX);
+    const targetFileName = buildDriveFileName(sub.universityRollNo, sub.studentName, sub.fileName);
+    const normalizedTargetName = targetFileName.trim().toLowerCase();
+    const normalizedBaseName = sub.fileName.trim().toLowerCase();
+
+    const existingDuplicate = submissions.find((other) => {
+      if (other.id === sub.id) return false;
+      if (other.driveSyncStatus !== 'synced') return false;
+      // Check strictly inside the immediate parent folder only (never ancestor or sibling folders)
+      if (folderId) {
+        if ((other.driveFolderId || '').trim() !== folderId) return false;
+      } else {
+        if (
+          other.sessionId !== sub.sessionId ||
+          other.semesterId !== sub.semesterId ||
+          (other.courseType || '') !== (sub.courseType || '') ||
+          other.subject.trim().toLowerCase() !== sub.subject.trim().toLowerCase()
+        ) {
+          return false;
+        }
+      }
+      const otherName = other.fileName.trim().toLowerCase();
+      const otherTargetName = buildDriveFileName(other.universityRollNo, other.studentName, other.fileName)
+        .trim()
+        .toLowerCase();
+      return (
+        otherName === normalizedTargetName ||
+        otherName === normalizedBaseName ||
+        otherTargetName === normalizedTargetName
+      );
+    });
+
+    if (existingDuplicate) {
+      throw new ApiError('file already exist', 409, 'FILE_ALREADY_EXISTS');
+    }
 
     const driveRes = await uploadStagedToDrive({
       stagedFileId: sub.stagedFileId,
@@ -1173,6 +1541,7 @@ export function AdminPortal({
 
     try {
       await updateDoc(doc(db, 'submissions', sub.id), {
+        fileName: targetFileName,
         driveFileId: driveRes.driveFileId,
         driveFolderId: folderId,
         driveWebViewLink: driveRes.driveWebViewLink,
@@ -1191,15 +1560,35 @@ export function AdminPortal({
     setSyncingDrive(true);
     setFeedback(null);
     let syncedCount = 0;
+    const duplicateFiles: string[] = [];
     try {
       for (const sub of pending) {
-        await syncSingleSubmissionToDrive(sub);
-        syncedCount += 1;
+        try {
+          await syncSingleSubmissionToDrive(sub);
+          syncedCount += 1;
+        } catch (err: unknown) {
+          if (err instanceof ApiError && (err.status === 409 || err.code === 'FILE_ALREADY_EXISTS')) {
+            duplicateFiles.push(sub.fileName);
+            continue;
+          }
+          throw err;
+        }
       }
-      setFeedback({
-        kind: 'success',
-        text: `Synced ${syncedCount} ${syncedCount === 1 ? 'document' : 'documents'} to Google Drive with restricted student permissions.`,
-      });
+      if (duplicateFiles.length > 0) {
+        const previewNames = duplicateFiles.slice(0, 3).join(', ');
+        setFeedback({
+          kind: 'warning',
+          text:
+            syncedCount > 0
+              ? `Synced ${syncedCount} file(s). Warning: file already exist — skipped ${duplicateFiles.length} duplicate (${previewNames}).`
+              : `Warning: file already exist in the target folder (${previewNames}).`,
+        });
+      } else {
+        setFeedback({
+          kind: 'success',
+          text: `Synced ${syncedCount} ${syncedCount === 1 ? 'document' : 'documents'} to Google Drive with restricted student permissions.`,
+        });
+      }
     } catch (err: unknown) {
       setFeedback({
         kind: 'error',
@@ -1211,6 +1600,526 @@ export function AdminPortal({
       setSyncingDrive(false);
     }
   };
+
+  const buildDriveSubmissionDocId = (driveFileId: string): string => {
+    const cleaned = driveFileId.replace(/[^a-zA-Z0-9_-]/g, '');
+    let id = `gdrive_${cleaned}`.slice(0, 120);
+    while (id.length < 24) {
+      id += '0';
+    }
+    return id;
+  };
+
+  const syncFromGoogleDrive = useCallback(
+    async (mode: 'auto' | 'manual') => {
+      if (!user || !hasDriveToken || !isFirebaseAdmin || !adminToken) return;
+      if (syncingFromDriveRef.current) return;
+
+      syncingFromDriveRef.current = true;
+      setSyncingFromDrive(true);
+      if (mode === 'manual') {
+        setFeedback(null);
+      }
+
+      try {
+        const snapshot = latestDataRef.current;
+        const knownFolderIds = Array.from(
+          new Set(
+            [
+              ...snapshot.sessions.map((s) => s.driveFolderId || ''),
+              ...snapshot.semesters.map((s) => s.driveFolderId || ''),
+              ...snapshot.papers.map((p) => p.driveFolderId || ''),
+              ...snapshot.submissions.map((s) => s.driveFolderId || ''),
+            ].filter(Boolean)
+          )
+        ).slice(0, 150);
+
+        const trackedDriveFileIds = Array.from(
+          new Set(
+            snapshot.submissions
+              .filter((s) => Boolean(s.driveFileId && s.driveFileId.trim()))
+              .map((s) => s.driveFileId.trim())
+          )
+        ).slice(0, 500);
+
+        const syncRes = await syncFilesFromDrive({
+          rootFolderId: snapshot.driveConfig?.rootFolderId || '',
+          rootFolderName: CENTRAL_DRIVE_ROOT_FOLDER,
+          folderIds: knownFolderIds,
+          trackedDriveFileIds,
+        });
+
+        setMissingDriveReadScope(syncRes.hasReadonlyScope === false);
+
+        // Automatically persist discovered root folder config if not yet stored
+        if (syncRes.rootFolder && snapshot.driveConfig?.rootFolderId !== syncRes.rootFolder.id) {
+          try {
+            await setDoc(doc(db, 'driveConfig', 'central'), {
+              rootFolderId: syncRes.rootFolder.id,
+              rootFolderName: syncRes.rootFolder.name.slice(0, 120),
+              rootFolderUrl: syncRes.rootFolder.webViewLink.slice(0, LIMITS.URL_MAX),
+              connectedEmail: (user.email || CENTRAL_DRIVE_EMAIL).toLowerCase(),
+              updatedByUid: user.uid,
+              updatedAt: serverTimestamp(),
+            });
+          } catch {
+            // Non-fatal if driveConfig write fails
+          }
+        }
+
+        const current = latestDataRef.current;
+        const existingByDriveId = new Map<string, AssignmentSubmission>();
+        for (const sub of current.submissions) {
+          if (sub.driveFileId) {
+            existingByDriveId.set(sub.driveFileId, sub);
+          }
+        }
+
+        let importedCount = 0;
+        let updatedCount = 0;
+        let deletedCount = 0;
+        let failedDeleteCount = 0;
+        let skippedNoCatalogCount = 0;
+
+        // 1. Reflect files deleted or trashed in Google Drive by removing them from Firestore and the UI list immediately (in parallel chunks)
+        const deletedIdSet = new Set(syncRes.deletedDriveFileIds || []);
+        const deletedDocIds = new Set<string>();
+        if (deletedIdSet.size > 0) {
+          const toDelete = current.submissions.filter((sub) => {
+            const subDriveId = (sub.driveFileId || '').trim();
+            return Boolean(subDriveId && deletedIdSet.has(subDriveId));
+          });
+          const DELETE_CONCURRENCY = 10;
+          for (let i = 0; i < toDelete.length; i += DELETE_CONCURRENCY) {
+            const chunk = toDelete.slice(i, i + DELETE_CONCURRENCY);
+            await Promise.all(
+              chunk.map(async (sub) => {
+                try {
+                  await deleteDoc(doc(db, 'submissions', sub.id));
+                  deletedDocIds.add(sub.id);
+                  deletedCount += 1;
+                  if (sub.stagedFileId) {
+                    void deleteVaultFile(sub.stagedFileId, adminToken).catch(() => undefined);
+                  }
+                } catch (delErr) {
+                  console.error('Failed to remove deleted Drive submission from Firestore:', sub.id, delErr);
+                  failedDeleteCount += 1;
+                }
+              })
+            );
+          }
+          if (deletedDocIds.size > 0) {
+            setSubmissions((prev) => prev.filter((item) => !deletedDocIds.has(item.id)));
+          }
+          setPreviewSubmission((prev) =>
+            prev && ((prev.driveFileId && deletedIdSet.has(prev.driveFileId.trim())) || deletedDocIds.has(prev.id))
+              ? null
+              : prev
+          );
+        }
+
+        // 2. Ensure a fallback Session & Semester exist if Drive has new PDFs but Firestore catalog is empty
+        let fallbackSession: AcademicSession | null =
+          current.sessions.find((s) => s.status === 'active') || current.sessions[0] || null;
+        let fallbackSemester: AcademicSemester | null = fallbackSession
+          ? current.semesters.find((s) => s.sessionId === fallbackSession!.id && s.status === 'active') ||
+            current.semesters.find((s) => s.sessionId === fallbackSession!.id) ||
+            current.semesters[0] ||
+            null
+          : current.semesters[0] || null;
+
+        const hasNewDriveFiles = syncRes.files.some((f) => !existingByDriveId.has(f.driveFileId));
+        if (hasNewDriveFiles && (!fallbackSession || !fallbackSemester)) {
+          try {
+            if (!fallbackSession) {
+              const sessionRef = doc(collection(db, 'sessions'));
+              const sessionDoc: AcademicSession = {
+                id: sessionRef.id,
+                name: 'Drive Synced',
+                code: 'DRIVE-SYNC',
+                status: 'active',
+                driveFolderId: syncRes.rootFolder?.id || '',
+                driveFolderUrl: syncRes.rootFolder?.webViewLink || '',
+                createdByUid: user.uid,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              };
+              await setDoc(sessionRef, {
+                name: sessionDoc.name,
+                code: sessionDoc.code,
+                status: sessionDoc.status,
+                driveFolderId: sessionDoc.driveFolderId,
+                driveFolderUrl: sessionDoc.driveFolderUrl,
+                createdByUid: sessionDoc.createdByUid,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              fallbackSession = sessionDoc;
+            }
+            if (!fallbackSemester && fallbackSession) {
+              const semRef = doc(collection(db, 'semesters'));
+              const semDoc: AcademicSemester = {
+                id: semRef.id,
+                sessionId: fallbackSession.id,
+                sessionName: fallbackSession.name,
+                name: 'General',
+                semesterParity: 'Odd',
+                academicLevel: 'UG',
+                ugTrack: 'NEP',
+                status: 'active',
+                driveFolderId: syncRes.rootFolder?.id || '',
+                driveFolderUrl: syncRes.rootFolder?.webViewLink || '',
+                createdByUid: user.uid,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              };
+              await setDoc(semRef, {
+                sessionId: semDoc.sessionId,
+                sessionName: semDoc.sessionName,
+                name: semDoc.name,
+                semesterParity: semDoc.semesterParity,
+                academicLevel: semDoc.academicLevel,
+                ugTrack: semDoc.ugTrack,
+                status: semDoc.status,
+                driveFolderId: semDoc.driveFolderId,
+                driveFolderUrl: semDoc.driveFolderUrl,
+                createdByUid: semDoc.createdByUid,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              fallbackSemester = semDoc;
+            }
+          } catch {
+            // Fall through if catalog auto-creation is blocked
+          }
+        }
+
+        // 3. Reflect newly created and updated Google Drive files in Firestore (deduplicating same-name files strictly within their immediate parent folder)
+        const folderFileKeys = new Set<string>();
+        for (const sub of current.submissions) {
+          if (deletedIdSet.has(sub.driveFileId)) continue;
+          const parentFolder = (sub.driveFolderId || '').trim();
+          if (!parentFolder) continue;
+          folderFileKeys.add(`${parentFolder}::${(sub.fileName || '').trim().toLowerCase()}`);
+        }
+        let duplicateSkippedCount = 0;
+        let failedWriteCount = 0;
+        const pendingWriteOps: Array<() => Promise<void>> = [];
+
+        for (const driveFile of syncRes.files) {
+          const safeFileName = (driveFile.name || 'document').trim().slice(0, LIMITS.FILE_NAME_MAX) || 'document';
+          const safeOriginalBytes = Math.max(1, Math.min(52_428_800, Math.round(driveFile.sizeBytes || 1024)));
+          const safeCompressedBytes = Math.max(1, Math.min(716_800, Math.round(driveFile.sizeBytes || 1024)));
+          const safeLink = (
+            driveFile.webViewLink || `https://drive.google.com/file/d/${driveFile.driveFileId}/view`
+          ).slice(0, LIMITS.URL_MAX);
+          const safeFolderId = (driveFile.folderId || '').trim().slice(0, LIMITS.ID_MAX);
+          const folderFileKey = safeFolderId ? `${safeFolderId}::${safeFileName.toLowerCase()}` : '';
+
+          const existing = existingByDriveId.get(driveFile.driveFileId);
+          if (existing) {
+            if (folderFileKey) folderFileKeys.add(folderFileKey);
+            const needsUpdate =
+              existing.fileName !== safeFileName ||
+              existing.driveFolderId !== safeFolderId ||
+              existing.driveWebViewLink !== safeLink ||
+              existing.driveSyncStatus !== 'synced' ||
+              (driveFile.sizeBytes > 0 && existing.compressedSizeBytes !== safeCompressedBytes);
+
+            if (needsUpdate) {
+              pendingWriteOps.push(async () => {
+                try {
+                  await updateDoc(doc(db, 'submissions', existing.id), {
+                    fileName: safeFileName,
+                    driveFolderId: safeFolderId,
+                    driveWebViewLink: safeLink,
+                    compressedSizeBytes: safeCompressedBytes,
+                    originalSizeBytes: Math.max(existing.originalSizeBytes || 1, safeOriginalBytes),
+                    driveSyncStatus: 'synced',
+                    updatedAt: serverTimestamp(),
+                  });
+                  updatedCount += 1;
+                } catch {
+                  // Continue syncing remaining files if a single document update fails
+                }
+              });
+            }
+            continue;
+          }
+
+          if (folderFileKey && folderFileKeys.has(folderFileKey)) {
+            duplicateSkippedCount += 1;
+            continue;
+          }
+          if (folderFileKey) folderFileKeys.add(folderFileKey);
+
+          // Match Drive file folder path to configured Session / Semester / Paper
+          const pathLower = driveFile.folderPath.map((seg) => seg.trim().toLowerCase());
+
+          let matchedPaper = current.papers.find(
+            (p) => p.driveFolderId && p.driveFolderId === driveFile.folderId
+          );
+          if (!matchedPaper) {
+            matchedPaper = current.papers.find((p) => {
+              const codeLower = p.paperCode.trim().toLowerCase();
+              const folderMatch = `(${p.paperCode}, ${p.paperName})`.toLowerCase();
+              return pathLower.some(
+                (seg) => seg === folderMatch || (codeLower.length >= 2 && seg.includes(`(${codeLower},`))
+              );
+            });
+          }
+
+          let matchedSemester = matchedPaper
+            ? current.semesters.find((s) => s.id === matchedPaper!.semesterId) || null
+            : current.semesters.find((s) => s.driveFolderId && s.driveFolderId === driveFile.folderId) || null;
+
+          if (!matchedSemester) {
+            matchedSemester =
+              current.semesters.find((s) => pathLower.includes(s.name.trim().toLowerCase())) ||
+              fallbackSemester;
+          }
+
+          let matchedSession = matchedSemester
+            ? current.sessions.find((s) => s.id === matchedSemester!.sessionId) ||
+              (fallbackSession && fallbackSession.id === matchedSemester.sessionId ? fallbackSession : null)
+            : null;
+          if (!matchedSession) {
+            matchedSession =
+              current.sessions.find((s) => {
+                const n = s.name.trim().toLowerCase();
+                return pathLower.includes(n) || pathLower.includes(`session ${n}`);
+              }) || fallbackSession;
+          }
+
+          if (!matchedSession || !matchedSemester) {
+            skippedNoCatalogCount += 1;
+            continue;
+          }
+
+          // Parse roll number & student identity from filename or roster
+          const baseNameNoExt = safeFileName.replace(/\.[^.]+$/, '');
+          const nameParts = baseNameNoExt.split('_').filter(Boolean);
+          const candidateRoll = nameParts.length >= 2 ? nameParts[0].trim() : '';
+          const candidateNameFromFile =
+            nameParts.length >= 2 ? nameParts.slice(1).join(' ').replace(/\s+/g, ' ').trim() : '';
+
+          const matchedStudent =
+            (candidateRoll
+              ? current.students.find(
+                  (st) =>
+                    st.universityRollNo.trim().toLowerCase() === candidateRoll.toLowerCase() ||
+                    st.collegeRollNo.trim().toLowerCase() === candidateRoll.toLowerCase()
+                )
+              : undefined) ||
+            (driveFile.ownerEmail
+              ? current.students.find(
+                  (st) => st.email && st.email.trim().toLowerCase() === driveFile.ownerEmail
+                )
+              : undefined);
+
+          const parsedFolderPaperSeg = [...driveFile.folderPath]
+            .reverse()
+            .find((seg) => /^\([^,]+,.+\)$/.test(seg.trim()));
+          const parsedSubjectFromFolder = parsedFolderPaperSeg
+            ? parsedFolderPaperSeg.trim().replace(/^\(|\)$/g, '').replace(/,\s*/, ' — ')
+            : '';
+
+          const subjectRaw =
+            matchedPaper?.paperCodeAndName ||
+            parsedSubjectFromFolder ||
+            baseNameNoExt ||
+            'Drive Document';
+          const safeSubject = (subjectRaw.trim().length >= 2 ? subjectRaw.trim() : 'Drive Document').slice(
+            0,
+            LIMITS.SUBJECT_MAX
+          );
+
+          const pathCourseType = driveFile.folderPath.find((seg) =>
+            (COURSE_TYPES as string[]).includes(seg.trim().toUpperCase())
+          );
+          const safeCourseType = (matchedPaper?.courseType ||
+            (pathCourseType ? pathCourseType.trim().toUpperCase() : '')) as CourseType | '';
+
+          const safeAcademicLevel: AcademicLevel | '' =
+            matchedPaper?.academicLevel ||
+            matchedSemester.academicLevel ||
+            (pathLower.includes('pg') ? 'PG' : pathLower.includes('ug') ? 'UG' : '');
+
+          const safeUgTrack: UgTrack | '' =
+            safeAcademicLevel === 'UG'
+              ? matchedPaper?.ugTrack ||
+                matchedSemester.ugTrack ||
+                (pathLower.includes('aedp') ? 'AEDP' : pathLower.includes('nep') ? 'NEP' : '')
+              : '';
+
+          const safeParity: SemesterParity | '' =
+            matchedPaper?.semesterParity ||
+            matchedSemester.semesterParity ||
+            (pathLower.some((s) => s.includes('even'))
+              ? 'Even'
+              : pathLower.some((s) => s.includes('odd'))
+              ? 'Odd'
+              : '');
+
+          const safeStudentName = (
+            matchedStudent?.name?.trim() ||
+            candidateNameFromFile ||
+            (driveFile.ownerEmail && driveFile.ownerEmail !== CENTRAL_DRIVE_EMAIL
+              ? driveFile.ownerEmail.split('@')[0]
+              : '') ||
+            'Drive Synced Student'
+          ).slice(0, LIMITS.STUDENT_NAME_MAX);
+          const finalStudentName = safeStudentName.length >= 2 ? safeStudentName : 'Drive Synced Student';
+
+          const safeUniversityRoll = (
+            matchedStudent?.universityRollNo?.trim() ||
+            candidateRoll ||
+            'DRIVE-SYNC'
+          ).slice(0, LIMITS.ROLL_MAX);
+
+          const safeCollegeRoll = (
+            matchedStudent?.collegeRollNo?.trim() ||
+            safeUniversityRoll ||
+            'DRIVE-SYNC'
+          ).slice(0, LIMITS.ROLL_MAX);
+
+          const docId = buildDriveSubmissionDocId(driveFile.driveFileId);
+          const safeSessionName = (matchedSession.name.trim().length >= 2 ? matchedSession.name.trim() : 'Drive Synced').slice(
+            0,
+            LIMITS.SESSION_NAME_MAX
+          );
+          const safeSemesterName = (matchedSemester.name.trim().length >= 2 ? matchedSemester.name.trim() : 'General').slice(
+            0,
+            LIMITS.SEMESTER_NAME_MAX
+          );
+
+          pendingWriteOps.push(async () => {
+            try {
+              await setDoc(doc(db, 'submissions', docId), {
+                ownerUid: user.uid,
+                ownerEmail: (matchedStudent?.email || driveFile.ownerEmail || '').slice(0, LIMITS.EMAIL_MAX),
+                studentName: finalStudentName,
+                collegeRollNo: safeCollegeRoll,
+                universityRollNo: safeUniversityRoll,
+                subject: safeSubject,
+                courseType: (COURSE_TYPES as string[]).includes(safeCourseType) ? safeCourseType : '',
+                paperCode: (matchedPaper?.paperCode || '').slice(0, LIMITS.PAPER_CODE_MAX),
+                semesterParity: safeParity,
+                academicLevel: safeAcademicLevel,
+                ugTrack: safeUgTrack,
+                professorName: 'Google Drive Sync',
+                documentType: 'Assignment',
+                sessionId: matchedSession.id,
+                semesterId: matchedSemester.id,
+                sessionName: safeSessionName,
+                semesterName: safeSemesterName,
+                fileName: safeFileName,
+                originalSizeBytes: safeOriginalBytes,
+                compressedSizeBytes: safeCompressedBytes,
+                wasCompressed: false,
+                stagedFileId: '',
+                driveFileId: driveFile.driveFileId.slice(0, LIMITS.ID_MAX),
+                driveFolderId: safeFolderId,
+                driveWebViewLink: safeLink,
+                driveSyncStatus: 'synced',
+                status: 'submitted',
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              importedCount += 1;
+            } catch {
+              failedWriteCount += 1;
+            }
+          });
+        }
+
+        const WRITE_CONCURRENCY = 10;
+        for (let i = 0; i < pendingWriteOps.length; i += WRITE_CONCURRENCY) {
+          await Promise.all(pendingWriteOps.slice(i, i + WRITE_CONCURRENCY).map((op) => op()));
+        }
+
+        const syncedTime = new Date();
+        lastSyncEpochRef.current = syncedTime.getTime();
+        setLastDriveSyncAt(
+          syncedTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        );
+
+        if (mode === 'manual' || importedCount > 0 || updatedCount > 0 || deletedCount > 0 || failedDeleteCount > 0) {
+          const details: string[] = [];
+          if (importedCount > 0) details.push(`added ${importedCount} new`);
+          if (updatedCount > 0) details.push(`updated ${updatedCount}`);
+          if (deletedCount > 0) details.push(`removed ${deletedCount} deleted from Drive`);
+          if (failedDeleteCount > 0) details.push(`${failedDeleteCount} deleted file(s) could not be removed`);
+          if (duplicateSkippedCount > 0) {
+            details.push(`warning: file already exist (skipped ${duplicateSkippedCount} duplicate in same folder)`);
+          }
+          if (skippedNoCatalogCount > 0) {
+            details.push(`skipped ${skippedNoCatalogCount} (add a Session & Semester first)`);
+          }
+          if (failedWriteCount > 0) {
+            details.push(`${failedWriteCount} could not be saved`);
+          }
+          const summary =
+            details.length > 0
+              ? `Google Drive sync complete: ${details.join(', ')} (${syncRes.files.length} active files).`
+              : `Google Drive is up to date (${syncRes.files.length} files scanned across ${syncRes.folderCount} folders).`;
+          setFeedback({
+            kind: duplicateSkippedCount > 0 || failedWriteCount > 0 || failedDeleteCount > 0 ? 'warning' : 'success',
+            text: summary,
+          });
+        }
+      } catch (err: unknown) {
+        if (mode === 'manual') {
+          setFeedback({
+            kind: 'error',
+            text: err instanceof Error ? err.message : 'Unable to sync file data from Google Drive.',
+          });
+        }
+      } finally {
+        syncingFromDriveRef.current = false;
+        setSyncingFromDrive(false);
+      }
+    },
+    [adminToken, hasDriveToken, isFirebaseAdmin, user]
+  );
+
+  // Automatic Google Drive sync once initial submissions load, every 8s while visible, and immediately on tab focus/visibility return
+  useEffect(() => {
+    if (!adminToken || !isFirebaseAdmin || !hasDriveToken || !autoSyncDrive || !submissionsLoaded) {
+      return;
+    }
+
+    let initialTimer: number | undefined;
+    if (!initialDriveAutoSyncedRef.current) {
+      initialTimer = window.setTimeout(() => {
+        if (!initialDriveAutoSyncedRef.current) {
+          initialDriveAutoSyncedRef.current = true;
+          void syncFromGoogleDrive('auto');
+        }
+      }, 400);
+    }
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncFromGoogleDrive('auto');
+      }
+    }, 20_000);
+
+    const triggerImmediateSync = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastSyncEpochRef.current >= 3_000) {
+        void syncFromGoogleDrive('auto');
+      }
+    };
+    window.addEventListener('focus', triggerImmediateSync);
+    document.addEventListener('visibilitychange', triggerImmediateSync);
+
+    return () => {
+      if (initialTimer) window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', triggerImmediateSync);
+      document.removeEventListener('visibilitychange', triggerImmediateSync);
+    };
+  }, [adminToken, isFirebaseAdmin, hasDriveToken, autoSyncDrive, submissionsLoaded, syncFromGoogleDrive]);
 
   const handleExportSubmissionsExcel = async () => {
     const wb = new ExcelJS.Workbook();
@@ -1311,34 +2220,6 @@ export function AdminPortal({
               : 'Create the initial Administrator ID and password for this portal. For production deployment, set ADMIN_ID and ADMIN_PASSCODE in Settings → Secrets.'}
           </p>
 
-          {adminConfigured && (
-            <div className="grid grid-cols-2 gap-2 p-1 mb-5 bg-slate-100 rounded-lg text-xs font-medium">
-              <button
-                type="button"
-                onClick={() => {
-                  setRegisterMode(false);
-                  setAuthError(null);
-                }}
-                className={`py-1.5 rounded-md transition-colors cursor-pointer ${
-                  !registerMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Sign In
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setRegisterMode(true);
-                  setAuthError(null);
-                }}
-                className={`py-1.5 rounded-md transition-colors cursor-pointer ${
-                  registerMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Create Admin ID
-              </button>
-            </div>
-          )}
 
           {authError && (
             <div className="mb-4 px-3.5 py-2.5 text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg">
@@ -1595,6 +2476,12 @@ export function AdminPortal({
                 )}
               </>
             )}
+            {lastDriveSyncAt && (
+              <>
+                <span className="mx-2 text-slate-300">·</span>
+                <span>Drive synced at {lastDriveSyncAt}</span>
+              </>
+            )}
           </p>
         </div>
 
@@ -1603,6 +2490,15 @@ export function AdminPortal({
             <GoogleSignInButton onClick={onGoogleSignIn} disabled={signingIn} label="Authorize Google Drive" />
           ) : (
             <>
+              <button
+                type="button"
+                onClick={() => void syncFromGoogleDrive('manual')}
+                disabled={syncingFromDrive || syncingDrive}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                <CloudDownload className={`w-3.5 h-3.5 text-blue-700 ${syncingFromDrive ? 'animate-pulse' : ''}`} />
+                {syncingFromDrive ? 'Syncing Drive...' : 'Sync from Drive'}
+              </button>
               {!driveConfig?.rootFolderId && (
                 <button
                   type="button"
@@ -1653,15 +2549,45 @@ export function AdminPortal({
         </div>
       )}
 
+      {missingDriveReadScope && hasDriveToken && (
+        <div className="px-4 py-3 text-xs bg-amber-50 border border-amber-300 text-amber-950 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+            <span>
+              Your Google Drive sign-in currently has limited permission and cannot see files added directly in Google Drive. Click <strong>Reconnect Google Drive</strong> and approve Drive read access to sync all added/deleted files.
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={async () => {
+              const ok = await onGoogleSignIn();
+              if (ok) {
+                setMissingDriveReadScope(false);
+                void syncFromGoogleDrive('manual');
+              }
+            }}
+            disabled={signingIn}
+            className="px-3 py-1.5 text-xs font-medium text-amber-950 bg-amber-100 border border-amber-300 rounded-md hover:bg-amber-200 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+          >
+            Reconnect Google Drive
+          </button>
+        </div>
+      )}
+
       {feedback && (
         <div
           className={`flex items-center justify-between gap-4 px-4 py-3 rounded-lg border text-sm ${
             feedback.kind === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : feedback.kind === 'warning'
+              ? 'bg-amber-50 border-amber-300 text-amber-950'
               : 'bg-red-50 border-red-200 text-red-900'
           }`}
         >
-          <span>{feedback.text}</span>
+          <span className="flex items-center gap-2">
+            {feedback.kind === 'warning' && <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />}
+            {feedback.text}
+          </span>
           <button
             type="button"
             onClick={() => setFeedback(null)}
@@ -1692,15 +2618,6 @@ export function AdminPortal({
             }`}
           >
             Papers & Courses ({papers.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('students')}
-            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-              activeTab === 'students' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Student Roster ({students.length})
           </button>
           <button
             type="button"
@@ -1795,8 +2712,8 @@ export function AdminPortal({
                     required
                     className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
                   >
-                    {sessions.length === 0 && <option value="">Create a session first</option>}
-                    {sessions.map((s) => (
+                    {folderCatalogDedup.uniqueSessions.length === 0 && <option value="">Create a session first</option>}
+                    {folderCatalogDedup.uniqueSessions.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name}
                       </option>
@@ -1895,10 +2812,38 @@ export function AdminPortal({
 
           {/* Sessions & Semesters Ledger */}
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
               <h3 className="text-sm font-semibold text-slate-900">Configured Session & Semester Drive Folders</h3>
+              {folderCatalogDedup.duplicateCount > 0 && (
+                <div className="flex items-center gap-2.5 text-xs">
+                  <span className="inline-flex items-center gap-1.5 text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-md">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-700" />
+                    {folderCatalogDedup.duplicateCount} duplicate{' '}
+                    {folderCatalogDedup.duplicateCount === 1 ? 'entry' : 'entries'} hidden
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setConfirmState({
+                        open: true,
+                        title: 'Remove Duplicate Folder Entries?',
+                        description: `Permanently delete ${folderCatalogDedup.duplicateCount} duplicate session/semester ${
+                          folderCatalogDedup.duplicateCount === 1 ? 'record' : 'records'
+                        } from Firestore and keep the primary folder entries? Any linked papers or submissions will stay attached to the primary folder.`,
+                        confirmLabel: 'Remove Duplicates',
+                        destructive: true,
+                        onConfirm: handleCleanupDuplicateFolders,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-medium text-amber-950 bg-amber-100 border border-amber-300 rounded-md hover:bg-amber-200 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Clean Up Duplicates
+                  </button>
+                </div>
+              )}
             </div>
-            {semesters.length === 0 && sessions.length === 0 ? (
+            {folderCatalogDedup.uniqueSemesters.length === 0 && folderCatalogDedup.uniqueStandaloneSessions.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500">
                 No academic sessions configured yet. Add a session and semester above.
               </div>
@@ -1917,34 +2862,16 @@ export function AdminPortal({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
-                    {semesters.map((sem) => {
+                    {folderCatalogDedup.uniqueSemesters.map((sem) => {
                       const folderUrl = safeExternalUrl(sem.driveFolderUrl);
                       return (
                         <tr key={sem.id} className="hover:bg-slate-50/70">
                           <td className="py-3 px-4 font-medium text-slate-900">{sem.sessionName}</td>
                           <td className="py-3 px-4 text-slate-800">{sem.name}</td>
-                          <td className="py-3 px-4 text-xs">
-                            <select
-                              aria-label={`Semester term for ${sem.name}`}
-                              value={sem.semesterParity || ''}
-                              onChange={async (e) => {
-                                const nextParity = e.target.value as SemesterParity;
-                                if (!nextParity) return;
-                                try {
-                                  await updateDoc(doc(db, 'semesters', sem.id), {
-                                    semesterParity: nextParity,
-                                    updatedAt: serverTimestamp(),
-                                  });
-                                } catch (err) {
-                                  handleFirestoreError(err, OperationType.UPDATE, `semesters/${sem.id}`);
-                                }
-                              }}
-                              className="h-8 px-2.5 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-800 shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700 cursor-pointer"
-                            >
-                              {!sem.semesterParity && <option value="">Select Odd / Even</option>}
-                              <option value="Odd">Odd Semester</option>
-                              <option value="Even">Even Semester</option>
-                            </select>
+                          <td className="py-3 px-4 text-xs font-medium text-slate-800">
+                            <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-800 whitespace-nowrap">
+                              {sem.semesterParity === 'Even' ? 'Even Semester' : 'Odd Semester'}
+                            </span>
                           </td>
                           <td className="py-3 px-4 text-xs font-medium text-slate-800">
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-800">
@@ -2043,9 +2970,7 @@ export function AdminPortal({
                         </tr>
                       );
                     })}
-                    {sessions
-                      .filter((s) => !semesters.some((sem) => sem.sessionId === s.id))
-                      .map((s) => (
+                    {folderCatalogDedup.uniqueStandaloneSessions.map((s) => (
                         <tr key={s.id} className="bg-slate-50/40 text-xs text-slate-600">
                           <td className="py-2.5 px-4 font-medium text-slate-900">{s.name}</td>
                           <td className="py-2.5 px-4 italic">No semesters added yet</td>
@@ -2642,7 +3567,7 @@ export function AdminPortal({
                   type="search"
                   value={subSearch}
                   onChange={(e) => setSubSearch(e.target.value)}
-                  placeholder="Search student, roll, subject..."
+                  placeholder="Search file name, student, roll, subject..."
                   className="w-full h-9 pl-9 pr-3 text-sm bg-white border border-slate-300 rounded-lg"
                 />
               </div>
@@ -2656,7 +3581,7 @@ export function AdminPortal({
                 className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg"
               >
                 <option value="all">All Sessions</option>
-                {sessions.map((s) => (
+                {folderCatalogDedup.uniqueSessions.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
                   </option>
@@ -2669,7 +3594,7 @@ export function AdminPortal({
                 className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg"
               >
                 <option value="all">All Semesters</option>
-                {semesters
+                {folderCatalogDedup.uniqueSemesters
                   .filter((sem) => filterSessionId === 'all' || sem.sessionId === filterSessionId)
                   .map((sem) => (
                     <option key={sem.id} value={sem.id}>
@@ -2711,16 +3636,18 @@ export function AdminPortal({
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-600">
                       <th className="py-2.5 px-4">Student & Roll Nos</th>
-                      <th className="py-2.5 px-4">Subject & Professor</th>
+                      <th className="py-2.5 px-4">File & Subject</th>
                       <th className="py-2.5 px-4">Session / Semester</th>
-                      <th className="py-2.5 px-4 text-right">PDF Size</th>
+                      <th className="py-2.5 px-4 text-right">Size</th>
                       <th className="py-2.5 px-4">Drive Storage</th>
                       <th className="py-2.5 px-4">Review Status</th>
                       <th className="py-2.5 px-4 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
-                    {filteredSubmissions.map((sub) => (
+                    {filteredSubmissions.map((sub) => {
+                      const safeDriveLink = safeExternalUrl(sub.driveWebViewLink);
+                      return (
                       <tr key={sub.id} className="hover:bg-slate-50/70">
                         <td className="py-3 px-4">
                           <div className="font-medium text-slate-900">{sub.studentName}</div>
@@ -2729,10 +3656,26 @@ export function AdminPortal({
                           </div>
                         </td>
                         <td className="py-3 px-4">
-                          <div className="font-medium text-slate-900">{sub.subject}</div>
+                          <div className="font-medium text-slate-900 flex items-center gap-1.5">
+                            {safeDriveLink ? (
+                              <a
+                                href={safeDriveLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-blue-700 hover:underline truncate max-w-[260px]"
+                                title={sub.fileName}
+                              >
+                                {sub.fileName}
+                              </a>
+                            ) : (
+                              <span className="truncate max-w-[260px]" title={sub.fileName}>
+                                {sub.fileName}
+                              </span>
+                            )}
+                          </div>
                           <div className="text-xs text-slate-500">
-                            {sub.courseType ? `${sub.courseType} · ` : ''}
-                            {sub.professorName} · {sub.documentType}
+                            {sub.subject} · {sub.courseType ? `${sub.courseType} · ` : ''}
+                            {sub.professorName}
                           </div>
                         </td>
                         <td className="py-3 px-4 text-xs text-slate-700">
@@ -2760,7 +3703,14 @@ export function AdminPortal({
                                   await syncSingleSubmissionToDrive(sub);
                                   setFeedback({ kind: 'success', text: `Synced "${sub.fileName}" to Google Drive.` });
                                 } catch (err: unknown) {
-                                  setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Sync failed.' });
+                                  if (err instanceof ApiError && (err.status === 409 || err.code === 'FILE_ALREADY_EXISTS')) {
+                                    setFeedback({
+                                      kind: 'warning',
+                                      text: `Warning: file already exist ("${sub.fileName}") in this folder.`,
+                                    });
+                                  } else {
+                                    setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Sync failed.' });
+                                  }
                                 }
                               }}
                               className="inline-flex items-center gap-1 text-amber-700 hover:text-amber-900 font-medium cursor-pointer disabled:opacity-50"
@@ -2801,6 +3751,17 @@ export function AdminPortal({
                         </td>
                         <td className="py-3 px-4 text-right">
                           <div className="inline-flex items-center gap-1.5">
+                            {safeDriveLink && (
+                              <a
+                                href={safeDriveLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="Open in Google Drive"
+                                className="p-1.5 text-slate-600 hover:text-blue-700 hover:bg-blue-50 rounded-md"
+                              >
+                                <ExternalLink className="w-4 h-4" />
+                              </a>
+                            )}
                             <button
                               type="button"
                               onClick={() => setPreviewSubmission(sub)}
@@ -2833,7 +3794,7 @@ export function AdminPortal({
                                   },
                                 })
                               }
-                              title="Delete submission"
+                              title="Delete Submission"
                               className="p-1.5 text-slate-600 hover:text-red-700 hover:bg-red-50 rounded-md cursor-pointer"
                             >
                               <Trash2 className="w-4 h-4" />
@@ -2841,7 +3802,8 @@ export function AdminPortal({
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

@@ -789,6 +789,70 @@ async function startServer() {
     }
 
     try {
+      // Resolve target parent folder ID to prevent duplicate filenames in the same folder
+      let checkParentId = folderId;
+      if (!checkParentId && existingDriveFileId) {
+        const parentRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(existingDriveFileId)}?fields=parents`,
+          { headers: { Authorization: `Bearer ${driveToken}` } }
+        );
+        if (parentRes.status === 401) {
+          return res.status(401).json({ error: 'Google Drive authorization expired.' });
+        }
+        if (parentRes.ok) {
+          const parentJson = (await parentRes.json()) as { parents?: string[] };
+          if (Array.isArray(parentJson.parents) && parentJson.parents[0]) {
+            checkParentId = parentJson.parents[0];
+          }
+        }
+      }
+
+      const normalizedTargetName = targetFileName.trim().toLowerCase();
+      const parentClause = checkParentId
+        ? `'${escapeDriveQuery(checkParentId)}' in parents`
+        : `'root' in parents`;
+      let dupPageToken = '';
+      let dupPages = 0;
+
+      do {
+        const dupUrl = new URL('https://www.googleapis.com/drive/v3/files');
+        dupUrl.searchParams.set(
+          'q',
+          `${parentClause} and trashed = false and mimeType != 'application/vnd.google-apps.folder'`
+        );
+        dupUrl.searchParams.set('fields', 'nextPageToken,files(id,name)');
+        dupUrl.searchParams.set('pageSize', '1000');
+        dupUrl.searchParams.set('spaces', 'drive');
+        if (dupPageToken) dupUrl.searchParams.set('pageToken', dupPageToken);
+
+        const dupRes = await fetch(dupUrl.toString(), {
+          headers: { Authorization: `Bearer ${driveToken}` },
+        });
+        if (dupRes.status === 401) {
+          return res.status(401).json({ error: 'Google Drive authorization expired.' });
+        }
+        if (!dupRes.ok) {
+          break;
+        }
+        const dupJson = (await dupRes.json()) as {
+          files?: Array<{ id: string; name: string }>;
+          nextPageToken?: string;
+        };
+        const conflict = (dupJson.files || []).find(
+          (f) => f.id !== existingDriveFileId && (f.name || '').trim().toLowerCase() === normalizedTargetName
+        );
+        if (conflict) {
+          return res.status(409).json({
+            error: 'file already exist',
+            code: 'FILE_ALREADY_EXISTS',
+            existingFileId: conflict.id,
+            existingFileName: conflict.name,
+          });
+        }
+        dupPageToken = dupJson.nextPageToken || '';
+        dupPages += 1;
+      } while (dupPageToken && dupPages < 5);
+
       let fileResult: { id: string; name: string; webViewLink?: string };
 
       if (existingDriveFileId) {
@@ -948,6 +1012,501 @@ async function startServer() {
       return res.json({ ok: true });
     } catch (err: unknown) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Drive delete failed.' });
+    }
+  });
+
+  app.post('/api/drive/sync-files', async (req: Request, res: Response) => {
+    const caller = await verifyFirebaseCaller(req);
+    if (!caller) return res.status(401).json({ error: 'Sign in with Google first.' });
+
+    const driveToken = getDriveToken(req);
+    if (!driveToken) return res.status(401).json({ error: 'Google Drive authorization token missing.' });
+
+    const verifyOnly = req.body?.verifyOnly === true;
+    const requestedRootId = typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.trim() : '';
+    const requestedRootName =
+      typeof req.body?.rootFolderName === 'string' && req.body.rootFolderName.trim()
+        ? req.body.rootFolderName.trim().slice(0, 120)
+        : 'Maths PCB Academic Repository';
+    const extraFolderIds: string[] = Array.isArray(req.body?.folderIds)
+      ? (req.body.folderIds as unknown[])
+          .filter((id): id is string => typeof id === 'string' && SAFE_ID_REGEX.test(id.trim()))
+          .map((id) => id.trim())
+          .slice(0, 150)
+      : [];
+    const trackedDriveFileIds: string[] = Array.isArray(req.body?.trackedDriveFileIds)
+      ? Array.from(
+          new Set<string>(
+            (req.body.trackedDriveFileIds as unknown[])
+              .filter((id): id is string => typeof id === 'string' && SAFE_ID_REGEX.test(id.trim()))
+              .map((id) => id.trim())
+          )
+        ).slice(0, 500)
+      : [];
+
+    if (requestedRootId && !SAFE_ID_REGEX.test(requestedRootId)) {
+      return res.status(400).json({ error: 'Invalid root folder ID.' });
+    }
+
+    type DriveListItem = {
+      id: string;
+      name: string;
+      mimeType: string;
+      size?: string;
+      parents?: string[];
+      webViewLink?: string;
+      createdTime?: string;
+      modifiedTime?: string;
+      owners?: Array<{ emailAddress?: string; displayName?: string }>;
+    };
+
+    const isNonTransientDrive403 = async (resp: globalThis.Response): Promise<boolean> => {
+      try {
+        const body = (await resp.json()) as {
+          error?: { errors?: Array<{ reason?: string }> };
+        };
+        const reasons = (body.error?.errors || []).map((e) => (e.reason || '').toLowerCase());
+        const transientOrScopeReasons = new Set([
+          'ratelimitexceeded',
+          'userratelimitexceeded',
+          'dailylimitexceeded',
+          'insufficientpermissions',
+          'autherror',
+          'accessnotconfigured',
+        ]);
+        if (reasons.some((r) => transientOrScopeReasons.has(r))) {
+          return false;
+        }
+        return reasons.length > 0;
+      } catch {
+        return false;
+      }
+    };
+
+    try {
+      const scopeCheckPromise: Promise<boolean | undefined> = verifyOnly
+        ? Promise.resolve(undefined)
+        : (async () => {
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 1500);
+            try {
+              const infoRes = await fetch('https://www.googleapis.com/oauth2/v3/tokeninfo', {
+                headers: { Authorization: `Bearer ${driveToken}` },
+                signal: controller.signal,
+              });
+              if (!infoRes.ok) return undefined;
+              const info = (await infoRes.json()) as { scope?: string };
+              const scopes = (info.scope || '').split(/\s+/).filter(Boolean);
+              return (
+                scopes.includes('https://www.googleapis.com/auth/drive.readonly') ||
+                scopes.includes('https://www.googleapis.com/auth/drive')
+              );
+            } catch {
+              return undefined;
+            } finally {
+              clearTimeout(timeoutId);
+            }
+          })();
+
+      let rootFolder: { id: string; name: string; webViewLink: string } | null = null;
+
+      if (!verifyOnly) {
+        if (requestedRootId) {
+          const metaRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(requestedRootId)}?supportsAllDrives=true&fields=id,name,webViewLink,trashed,explicitlyTrashed`,
+            { headers: { Authorization: `Bearer ${driveToken}` } }
+          );
+          if (metaRes.ok) {
+            const meta = (await metaRes.json()) as {
+              id?: string;
+              name?: string;
+              webViewLink?: string;
+              trashed?: boolean;
+              explicitlyTrashed?: boolean;
+            };
+            if (meta.id && !meta.trashed && !meta.explicitlyTrashed) {
+              rootFolder = {
+                id: meta.id,
+                name: meta.name || requestedRootName,
+                webViewLink: meta.webViewLink || `https://drive.google.com/drive/folders/${meta.id}`,
+              };
+            }
+          } else if (metaRes.status === 401) {
+            return res.status(401).json({ error: 'Google Drive authorization expired.' });
+          }
+        }
+
+        if (!rootFolder) {
+          const searchUrl = new URL('https://www.googleapis.com/drive/v3/files');
+          searchUrl.searchParams.set(
+            'q',
+            `name = '${escapeDriveQuery(requestedRootName)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+          );
+          searchUrl.searchParams.set('fields', 'files(id,name,webViewLink)');
+          searchUrl.searchParams.set('spaces', 'drive');
+          searchUrl.searchParams.set('supportsAllDrives', 'true');
+          searchUrl.searchParams.set('includeItemsFromAllDrives', 'true');
+          searchUrl.searchParams.set('pageSize', '5');
+
+          const searchRes = await fetch(searchUrl.toString(), {
+            headers: { Authorization: `Bearer ${driveToken}` },
+          });
+          if (!searchRes.ok) {
+            const errText = await searchRes.text();
+            return res.status(searchRes.status).json({ error: `Drive folder lookup failed: ${errText}` });
+          }
+          const searchJson = (await searchRes.json()) as {
+            files?: Array<{ id: string; name: string; webViewLink?: string }>;
+          };
+          if (searchJson.files && searchJson.files.length > 0) {
+            const first = searchJson.files[0];
+            rootFolder = {
+              id: first.id,
+              name: first.name,
+              webViewLink: first.webViewLink || `https://drive.google.com/drive/folders/${first.id}`,
+            };
+          }
+        }
+      }
+
+      const visitedFolders = new Set<string>();
+      const seenFiles = new Map<
+        string,
+        {
+          driveFileId: string;
+          name: string;
+          mimeType: string;
+          sizeBytes: number;
+          folderId: string;
+          folderPath: string[];
+          webViewLink: string;
+          createdTime: string;
+          modifiedTime: string;
+          ownerEmail: string;
+        }
+      >();
+
+      const MAX_FOLDERS = 250;
+      const MAX_DEPTH = 8;
+      const MAX_FILES = 600;
+      const OR_BATCH_SIZE = 15;
+      const PARALLEL_BATCHES = 4;
+
+      const listDriveChildrenBatch = async (parentIds: string[]): Promise<DriveListItem[]> => {
+        if (parentIds.length === 0) return [];
+        const items: DriveListItem[] = [];
+        let pageToken = '';
+        let pages = 0;
+
+        const parentsClause =
+          parentIds.length === 1
+            ? `'${escapeDriveQuery(parentIds[0])}' in parents`
+            : `(${parentIds.map((id) => `'${escapeDriveQuery(id)}' in parents`).join(' or ')})`;
+
+        do {
+          const query = `${parentsClause} and trashed = false`;
+          const url = new URL('https://www.googleapis.com/drive/v3/files');
+          url.searchParams.set('q', query);
+          url.searchParams.set(
+            'fields',
+            'nextPageToken,files(id,name,mimeType,size,parents,webViewLink,createdTime,modifiedTime,owners(emailAddress,displayName))'
+          );
+          url.searchParams.set('pageSize', '1000');
+          url.searchParams.set('spaces', 'drive');
+          url.searchParams.set('supportsAllDrives', 'true');
+          url.searchParams.set('includeItemsFromAllDrives', 'true');
+          if (pageToken) url.searchParams.set('pageToken', pageToken);
+
+          const listRes = await fetch(url.toString(), {
+            headers: { Authorization: `Bearer ${driveToken}` },
+          });
+          if (!listRes.ok) {
+            const errText = await listRes.text();
+            const err = new Error(`Drive list failed (${listRes.status}): ${errText}`) as Error & { status?: number };
+            err.status = listRes.status;
+            throw err;
+          }
+          const json = (await listRes.json()) as { files?: DriveListItem[]; nextPageToken?: string };
+          if (Array.isArray(json.files)) {
+            items.push(...json.files);
+          }
+          pageToken = json.nextPageToken || '';
+          pages += 1;
+        } while (pageToken && pages < 5);
+
+        return items;
+      };
+
+      type FolderNode = { id: string; path: string[]; depth: number };
+      let scanTruncated = false;
+
+      const crawlFromSeeds = async (seeds: FolderNode[]): Promise<boolean> => {
+        let currentLevel = seeds;
+
+        while (currentLevel.length > 0) {
+          const nodesToScan: FolderNode[] = [];
+          for (const node of currentLevel) {
+            if (visitedFolders.has(node.id)) continue;
+            if (visitedFolders.size >= MAX_FOLDERS) {
+              scanTruncated = true;
+              break;
+            }
+            visitedFolders.add(node.id);
+            nodesToScan.push(node);
+          }
+          if (nodesToScan.length === 0) break;
+
+          const levelMap = new Map<string, FolderNode>(nodesToScan.map((n) => [n.id, n]));
+          const chunks: FolderNode[][] = [];
+          for (let i = 0; i < nodesToScan.length; i += OR_BATCH_SIZE) {
+            chunks.push(nodesToScan.slice(i, i + OR_BATCH_SIZE));
+          }
+
+          const nextLevel: FolderNode[] = [];
+          for (let i = 0; i < chunks.length; i += PARALLEL_BATCHES) {
+            const wave = chunks.slice(i, i + PARALLEL_BATCHES);
+            const waveResults = await Promise.all(
+              wave.map(async (chunk) => {
+                try {
+                  const items = await listDriveChildrenBatch(chunk.map((n) => n.id));
+                  return { unauthorized: false, items };
+                } catch (err: unknown) {
+                  if ((err as { status?: number })?.status === 401) {
+                    return { unauthorized: true, items: [] as DriveListItem[] };
+                  }
+                  const fallbackItems: DriveListItem[] = [];
+                  let saw401 = false;
+                  await Promise.all(
+                    chunk.map(async (node) => {
+                      try {
+                        const single = await listDriveChildrenBatch([node.id]);
+                        fallbackItems.push(...single);
+                      } catch (innerErr: unknown) {
+                        if ((innerErr as { status?: number })?.status === 401) saw401 = true;
+                      }
+                    })
+                  );
+                  return { unauthorized: saw401, items: fallbackItems };
+                }
+              })
+            );
+
+            if (waveResults.some((r) => r.unauthorized)) {
+              return false;
+            }
+
+            for (const resWave of waveResults) {
+              for (const item of resWave.items) {
+                const matchedParentId = (item.parents || []).find((pid) => levelMap.has(pid));
+                const parentNode = matchedParentId ? levelMap.get(matchedParentId) : undefined;
+                if (item.mimeType === 'application/vnd.google-apps.folder') {
+                  if (parentNode && parentNode.depth < MAX_DEPTH && !visitedFolders.has(item.id)) {
+                    nextLevel.push({
+                      id: item.id,
+                      path: [...parentNode.path, item.name],
+                      depth: parentNode.depth + 1,
+                    });
+                  }
+                } else if (seenFiles.size < MAX_FILES) {
+                  if (!seenFiles.has(item.id)) {
+                    seenFiles.set(item.id, {
+                      driveFileId: item.id,
+                      name: item.name || 'document',
+                      mimeType: item.mimeType || 'application/octet-stream',
+                      sizeBytes: Number(item.size) || 0,
+                      folderId: (item.parents && item.parents[0]) || matchedParentId || '',
+                      folderPath: parentNode ? parentNode.path : [],
+                      webViewLink: item.webViewLink || `https://drive.google.com/file/d/${item.id}/view`,
+                      createdTime: item.createdTime || '',
+                      modifiedTime: item.modifiedTime || '',
+                      ownerEmail: (item.owners?.[0]?.emailAddress || '').toLowerCase(),
+                    });
+                  }
+                } else {
+                  scanTruncated = true;
+                }
+              }
+            }
+          }
+
+          if (seenFiles.size >= MAX_FILES) {
+            if (nextLevel.length > 0) scanTruncated = true;
+            break;
+          }
+          currentLevel = nextLevel;
+        }
+
+        return true;
+      };
+
+      if (!verifyOnly) {
+        if (rootFolder) {
+          const ok = await crawlFromSeeds([{ id: rootFolder.id, path: [], depth: 0 }]);
+          if (!ok) {
+            return res.status(401).json({ error: 'Google Drive authorization expired.' });
+          }
+        }
+        const unvisitedExtras = extraFolderIds.filter((fId) => !visitedFolders.has(fId));
+        if (unvisitedExtras.length > 0 && visitedFolders.size < MAX_FOLDERS && seenFiles.size < MAX_FILES) {
+          const ok = await crawlFromSeeds(unvisitedExtras.map((id) => ({ id, path: [], depth: 0 })));
+          if (!ok) {
+            return res.status(401).json({ error: 'Google Drive authorization expired.' });
+          }
+        }
+      }
+
+      const repoFolderIds = new Set<string>(visitedFolders);
+      if (rootFolder?.id) repoFolderIds.add(rootFolder.id);
+      for (const fId of extraFolderIds) repoFolderIds.add(fId);
+
+      // Verify tracked Drive file IDs not found in the scanned folders to confirm deletion/trash/removal
+      const deletedDriveFileIds: string[] = [];
+      const missingTrackedIds = trackedDriveFileIds.filter((id) => !seenFiles.has(id));
+      const CONCURRENCY = 12;
+
+      type FolderCheckState = { trashed: boolean; inRepo: boolean; reachedRootCleanly: boolean };
+      const folderCheckCache = new Map<string, FolderCheckState>();
+
+      const inspectFolderAncestors = async (parentId: string, depth = 0): Promise<FolderCheckState> => {
+        if (!parentId || !SAFE_ID_REGEX.test(parentId)) {
+          return { trashed: false, inRepo: false, reachedRootCleanly: true };
+        }
+        if (depth > 12) {
+          return { trashed: false, inRepo: false, reachedRootCleanly: false };
+        }
+        const cached = folderCheckCache.get(parentId);
+        if (cached) return cached;
+
+        try {
+          const pRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(parentId)}?supportsAllDrives=true&fields=id,trashed,explicitlyTrashed,parents`,
+            { headers: { Authorization: `Bearer ${driveToken}` } }
+          );
+          if (pRes.status === 404) {
+            const resState: FolderCheckState = { trashed: true, inRepo: false, reachedRootCleanly: true };
+            folderCheckCache.set(parentId, resState);
+            return resState;
+          }
+          if (!pRes.ok) {
+            const resState: FolderCheckState = { trashed: false, inRepo: repoFolderIds.has(parentId), reachedRootCleanly: false };
+            folderCheckCache.set(parentId, resState);
+            return resState;
+          }
+          const pMeta = (await pRes.json()) as {
+            trashed?: boolean;
+            explicitlyTrashed?: boolean;
+            parents?: string[];
+          };
+          if (pMeta.trashed || pMeta.explicitlyTrashed) {
+            const resState: FolderCheckState = { trashed: true, inRepo: false, reachedRootCleanly: true };
+            folderCheckCache.set(parentId, resState);
+            return resState;
+          }
+          const selfInRepo = repoFolderIds.has(parentId);
+          const nextParent = pMeta.parents?.[0];
+          if (!nextParent) {
+            const resState: FolderCheckState = { trashed: false, inRepo: selfInRepo, reachedRootCleanly: true };
+            folderCheckCache.set(parentId, resState);
+            return resState;
+          }
+          const upper = await inspectFolderAncestors(nextParent, depth + 1);
+          const resState: FolderCheckState = {
+            trashed: upper.trashed,
+            inRepo: selfInRepo || upper.inRepo,
+            reachedRootCleanly: upper.reachedRootCleanly,
+          };
+          folderCheckCache.set(parentId, resState);
+          return resState;
+        } catch {
+          return { trashed: false, inRepo: repoFolderIds.has(parentId), reachedRootCleanly: false };
+        }
+      };
+
+      for (let i = 0; i < missingTrackedIds.length; i += CONCURRENCY) {
+        const batch = missingTrackedIds.slice(i, i + CONCURRENCY);
+        const results = await Promise.all(
+          batch.map(async (fileId) => {
+            try {
+              const checkRes = await fetch(
+                `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=id,name,mimeType,size,parents,webViewLink,createdTime,modifiedTime,trashed,explicitlyTrashed,owners(emailAddress)`,
+                { headers: { Authorization: `Bearer ${driveToken}` } }
+              );
+              if (checkRes.status === 401) {
+                return { fileId, status: 'unauthorized' as const };
+              }
+              if (checkRes.status === 404) {
+                return { fileId, status: 'deleted' as const };
+              }
+              if (checkRes.status === 403) {
+                if (await isNonTransientDrive403(checkRes)) {
+                  return { fileId, status: 'deleted' as const };
+                }
+                return { fileId, status: 'unknown' as const };
+              }
+              if (!checkRes.ok) {
+                return { fileId, status: 'unknown' as const };
+              }
+              const meta = (await checkRes.json()) as DriveListItem & {
+                trashed?: boolean;
+                explicitlyTrashed?: boolean;
+              };
+              if (meta.trashed || meta.explicitlyTrashed) {
+                return { fileId, status: 'deleted' as const };
+              }
+              const firstParent = meta.parents?.[0];
+              if (!firstParent) {
+                return { fileId, status: 'deleted' as const };
+              }
+              const ancestorState = await inspectFolderAncestors(firstParent);
+              if (ancestorState.trashed) {
+                return { fileId, status: 'deleted' as const };
+              }
+              if (!verifyOnly && !scanTruncated && repoFolderIds.size > 0 && ancestorState.reachedRootCleanly && !ancestorState.inRepo) {
+                return { fileId, status: 'deleted' as const };
+              }
+              return { fileId, status: 'alive' as const, meta };
+            } catch {
+              return { fileId, status: 'unknown' as const };
+            }
+          })
+        );
+
+        if (results.some((r) => r.status === 'unauthorized')) {
+          return res.status(401).json({ error: 'Google Drive authorization expired.' });
+        }
+
+        for (const r of results) {
+          if (r.status === 'deleted') {
+            deletedDriveFileIds.push(r.fileId);
+          } else if (r.status === 'alive' && r.meta && !seenFiles.has(r.fileId)) {
+            seenFiles.set(r.fileId, {
+              driveFileId: r.meta.id || r.fileId,
+              name: r.meta.name || 'document',
+              mimeType: r.meta.mimeType || 'application/octet-stream',
+              sizeBytes: Number(r.meta.size) || 0,
+              folderId: (r.meta.parents && r.meta.parents[0]) || '',
+              folderPath: [],
+              webViewLink: r.meta.webViewLink || `https://drive.google.com/file/d/${r.fileId}/view`,
+              createdTime: r.meta.createdTime || '',
+              modifiedTime: r.meta.modifiedTime || '',
+              ownerEmail: (r.meta.owners?.[0]?.emailAddress || '').toLowerCase(),
+            });
+          }
+        }
+      }
+
+      const hasReadonlyScope = await scopeCheckPromise;
+
+      return res.json({
+        rootFolder,
+        folderCount: visitedFolders.size,
+        files: Array.from(seenFiles.values()),
+        deletedDriveFileIds,
+        hasReadonlyScope,
+        syncedAt: new Date().toISOString(),
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Drive sync failed.' });
     }
   });
 

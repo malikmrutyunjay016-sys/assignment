@@ -29,6 +29,32 @@ export interface DriveUploadResponse {
   driveWebViewLink: string;
 }
 
+export interface DriveSyncedFile {
+  driveFileId: string;
+  name: string;
+  mimeType?: string;
+  sizeBytes: number;
+  folderId: string;
+  folderPath: string[];
+  webViewLink: string;
+  createdTime: string;
+  modifiedTime: string;
+  ownerEmail: string;
+}
+
+export interface DriveSyncFromDriveResponse {
+  rootFolder: {
+    id: string;
+    name: string;
+    webViewLink: string;
+  } | null;
+  folderCount: number;
+  files: DriveSyncedFile[];
+  deletedDriveFileIds: string[];
+  hasReadonlyScope?: boolean;
+  syncedAt: string;
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -268,9 +294,14 @@ export async function uploadStagedToDrive(params: {
   if (!res.ok) {
     if (res.status === 401) {
       clearDriveAccessToken();
-      throw new Error('Your Google Drive authorization expired. Please sign in with Google again to reconnect Drive.');
+      throw new ApiError(
+        'Your Google Drive authorization expired. Please sign in with Google again to reconnect Drive.',
+        401,
+        'DRIVE_AUTH_EXPIRED'
+      );
     }
-    throw new Error(await parseErrorMessage(res, 'Could not upload PDF to Google Drive.'));
+    const { message, code } = await parseErrorPayload(res, 'Could not upload PDF to Google Drive.');
+    throw new ApiError(message, res.status, code);
   }
   return parseJsonOrThrow<DriveUploadResponse>(
     res,
@@ -322,4 +353,47 @@ export async function deleteDriveFile(driveFileId: string): Promise<void> {
     }
     throw new Error(await parseErrorMessage(res, 'Failed to delete file in Google Drive.'));
   }
+}
+
+export async function syncFilesFromDrive(params?: {
+  rootFolderId?: string;
+  rootFolderName?: string;
+  folderIds?: string[];
+  trackedDriveFileIds?: string[];
+  verifyOnly?: boolean;
+}): Promise<DriveSyncFromDriveResponse> {
+  const idToken = await getFirebaseIdToken();
+  const driveToken = getDriveAccessToken();
+  if (!idToken || !driveToken) {
+    throw new Error('Google Drive authorization required to sync files from Drive.');
+  }
+
+  const res = await fetch('/api/drive/sync-files', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+      'X-Drive-Token': driveToken,
+    },
+    body: JSON.stringify({
+      rootFolderId: params?.rootFolderId || '',
+      rootFolderName: params?.rootFolderName || '',
+      folderIds: params?.folderIds || [],
+      trackedDriveFileIds: params?.trackedDriveFileIds || [],
+      verifyOnly: Boolean(params?.verifyOnly),
+    }),
+  });
+
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearDriveAccessToken();
+      throw new Error('Your Google Drive authorization expired. Please sign in with Google again to reconnect Drive.');
+    }
+    throw new Error(await parseErrorMessage(res, 'Could not sync files from Google Drive.'));
+  }
+
+  return parseJsonOrThrow<DriveSyncFromDriveResponse>(
+    res,
+    'Google Drive sync endpoint did not return a valid response.'
+  );
 }

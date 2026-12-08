@@ -13,6 +13,7 @@ import {
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
@@ -27,11 +28,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ApiError,
   deleteDriveFile,
   deleteVaultFile,
   ensureDriveFolder,
   ProcessedPdfResponse,
   processPdfOnServer,
+  syncFilesFromDrive,
   uploadStagedToDrive,
 } from '../lib/api';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
@@ -41,6 +44,7 @@ import {
   AcademicSemester,
   AcademicSession,
   AssignmentSubmission,
+  buildDriveFileName,
   CENTRAL_DRIVE_EMAIL,
   COURSE_TYPES,
   CourseType,
@@ -135,7 +139,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
   const [collegeRollNo, setCollegeRollNo] = useState('');
   const [universityRollNo, setUniversityRollNo] = useState('');
   const [studentEmail, setStudentEmail] = useState('');
-  const [selectedCourseType, setSelectedCourseType] = useState<'all' | CourseType>('all');
+  const [selectedCourseType, setSelectedCourseType] = useState<'' | CourseType>('');
   const [selectedPaperId, setSelectedPaperId] = useState<string>('');
   const [courseType, setCourseType] = useState<CourseType | ''>('');
   const [paperCode, setPaperCode] = useState('');
@@ -151,7 +155,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
 
   // Submit & UI state
   const [submitting, setSubmitting] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string; receiptId?: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'success' | 'error' | 'warning'; text: string; receiptId?: string } | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [previewSubmission, setPreviewSubmission] = useState<AssignmentSubmission | null>(null);
   const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
@@ -165,8 +169,19 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
       query(collection(db, 'sessions'), where('status', '==', 'active')),
       (snap) => {
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AcademicSession);
-        list.sort((a, b) => a.name.localeCompare(b.name));
-        setSessions(list);
+        list.sort((a, b) => {
+          const driveDiff = (b.driveFolderId ? 1 : 0) - (a.driveFolderId ? 1 : 0);
+          return driveDiff !== 0 ? driveDiff : a.name.localeCompare(b.name);
+        });
+        const seenNames = new Set<string>();
+        const deduped = list.filter((s) => {
+          const key = s.name.trim().toLowerCase();
+          if (seenNames.has(key)) return false;
+          seenNames.add(key);
+          return true;
+        });
+        deduped.sort((a, b) => a.name.localeCompare(b.name));
+        setSessions(deduped);
         setLoadingData(false);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'sessions')
@@ -176,8 +191,32 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
       query(collection(db, 'semesters'), where('status', '==', 'active')),
       (snap) => {
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AcademicSemester);
-        list.sort((a, b) => a.name.localeCompare(b.name));
-        setSemesters(list);
+        list.sort((a, b) => {
+          const driveDiff = (b.driveFolderId ? 1 : 0) - (a.driveFolderId ? 1 : 0);
+          return driveDiff !== 0 ? driveDiff : a.name.localeCompare(b.name);
+        });
+        const seenKeys = new Set<string>();
+        const seenFolders = new Set<string>();
+        const deduped = list.filter((sem) => {
+          const folderKey = (sem.driveFolderId || '').trim();
+          const level = sem.academicLevel || 'UG';
+          const track = level === 'UG' ? (sem.ugTrack || '') : '';
+          const logicalKey = [
+            sem.sessionName.trim().toLowerCase(),
+            sem.name.trim().toLowerCase(),
+            (sem.semesterParity || 'Odd').toLowerCase(),
+            level.toLowerCase(),
+            track.toLowerCase(),
+          ].join('|');
+          if ((folderKey && seenFolders.has(folderKey)) || seenKeys.has(logicalKey)) {
+            return false;
+          }
+          if (folderKey) seenFolders.add(folderKey);
+          seenKeys.add(logicalKey);
+          return true;
+        });
+        deduped.sort((a, b) => a.name.localeCompare(b.name));
+        setSemesters(deduped);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'semesters')
     );
@@ -224,15 +263,25 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
       onSnapshot(
         doc(db, 'submissions', subId),
         (snap) => {
-          setTrackedSubsMap((prev) => {
-            const next = { ...prev };
-            if (snap.exists()) {
-              next[subId] = { id: snap.id, ...snap.data() } as AssignmentSubmission;
-            } else {
+          if (snap.exists()) {
+            setTrackedSubsMap((prev) => ({
+              ...prev,
+              [subId]: { id: snap.id, ...snap.data() } as AssignmentSubmission,
+            }));
+          } else {
+            setTrackedSubsMap((prev) => {
+              if (!(subId in prev)) return prev;
+              const next = { ...prev };
               delete next[subId];
-            }
-            return next;
-          });
+              return next;
+            });
+            setReceipts((prev) => {
+              if (!prev.some((r) => r.submissionId === subId)) return prev;
+              const nextList = prev.filter((r) => r.submissionId !== subId);
+              saveStoredReceipts(nextList);
+              return nextList;
+            });
+          }
         },
         () => {
           // Ignore deleted/inaccessible stale receipt IDs gracefully
@@ -275,6 +324,125 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
     });
     return list;
   }, [trackedSubsMap, signedInSubs]);
+
+  const submissionsRef = useRef<AssignmentSubmission[]>(submissions);
+  useEffect(() => {
+    submissionsRef.current = submissions;
+  }, [submissions]);
+
+  const driveVerifyBusyRef = useRef(false);
+  const lastDriveVerifyEpochRef = useRef(0);
+
+  // When Google Drive authorization is active on the Student Portal, verify tracked Drive files
+  // so files deleted from Google Drive are removed from Firestore and the submissions list automatically.
+  const trackedDriveIdsKey = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          submissions
+            .map((s) => (s.driveFileId || '').trim())
+            .filter(Boolean)
+        )
+      )
+        .sort()
+        .join(','),
+    [submissions]
+  );
+
+  useEffect(() => {
+    if (!user || !hasDriveToken || !trackedDriveIdsKey) return;
+
+    const verifyDeletedDriveFiles = async () => {
+      if (driveVerifyBusyRef.current) return;
+      const currentSubs = submissionsRef.current;
+      const trackedIds = Array.from(
+        new Set(currentSubs.map((s) => (s.driveFileId || '').trim()).filter(Boolean))
+      ).slice(0, 500);
+      if (trackedIds.length === 0) return;
+
+      driveVerifyBusyRef.current = true;
+      try {
+        const res = await syncFilesFromDrive({
+          verifyOnly: true,
+          trackedDriveFileIds: trackedIds,
+        });
+        lastDriveVerifyEpochRef.current = Date.now();
+
+        const deletedIdSet = new Set(res.deletedDriveFileIds || []);
+        if (deletedIdSet.size === 0) return;
+
+        const removedSubIds = new Set<string>();
+        const toDelete = submissionsRef.current.filter((sub) => {
+          const dId = (sub.driveFileId || '').trim();
+          return Boolean(dId && deletedIdSet.has(dId));
+        });
+        await Promise.all(
+          toDelete.map(async (sub) => {
+            try {
+              await deleteDoc(doc(db, 'submissions', sub.id));
+              removedSubIds.add(sub.id);
+            } catch {
+              // Skip if Firestore rules restrict deletion (e.g. finalized by admin for non-admin user)
+            }
+          })
+        );
+
+        if (removedSubIds.size > 0) {
+          setSignedInSubs((prev) => prev.filter((s) => !removedSubIds.has(s.id)));
+          setTrackedSubsMap((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            for (const id of removedSubIds) {
+              if (id in next) {
+                delete next[id];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+          setReceipts((prev) => {
+            const nextList = prev.filter((r) => !removedSubIds.has(r.submissionId));
+            if (nextList.length !== prev.length) {
+              saveStoredReceipts(nextList);
+              return nextList;
+            }
+            return prev;
+          });
+          setEditingId((prev) => (prev && removedSubIds.has(prev) ? null : prev));
+          setPreviewSubmission((prev) => (prev && removedSubIds.has(prev.id) ? null : prev));
+        }
+      } catch {
+        // Silent background verification failure
+      } finally {
+        driveVerifyBusyRef.current = false;
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => {
+      void verifyDeletedDriveFiles();
+    }, 600);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void verifyDeletedDriveFiles();
+      }
+    }, 20_000);
+
+    const triggerOnReturn = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastDriveVerifyEpochRef.current >= 3_000) {
+        void verifyDeletedDriveFiles();
+      }
+    };
+    window.addEventListener('focus', triggerOnReturn);
+    document.addEventListener('visibilitychange', triggerOnReturn);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', triggerOnReturn);
+      document.removeEventListener('visibilitychange', triggerOnReturn);
+    };
+  }, [user, hasDriveToken, trackedDriveIdsKey]);
 
   // Map stagedFileId -> vaultToken from stored receipts
   const vaultTokenByFileId = useMemo(() => {
@@ -348,29 +516,104 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
 
   useEffect(() => {
     if (isPgStudent) {
-      setSelectedCourseType('all');
+      setSelectedCourseType('');
       setCourseType('');
     }
   }, [isPgStudent]);
 
-  const filteredPapersForSemester = useMemo(
-    () =>
-      isPgStudent || selectedCourseType === 'all'
-        ? availablePapersForSemester
-        : availablePapersForSemester.filter((p) => p.courseType === selectedCourseType),
-    [availablePapersForSemester, selectedCourseType, isPgStudent]
-  );
+  const filteredPapersForSemester = useMemo(() => {
+    if (isPgStudent) return availablePapersForSemester;
+    if (!selectedCourseType) return [];
+    return availablePapersForSemester.filter(
+      (p) => (p.courseType || '').toUpperCase() === selectedCourseType
+    );
+  }, [availablePapersForSemester, selectedCourseType, isPgStudent]);
 
   useEffect(() => {
-    if (selectedPaperId && !availablePapersForSemester.some((p) => p.id === selectedPaperId)) {
+    if (selectedPaperId && !filteredPapersForSemester.some((p) => p.id === selectedPaperId)) {
       setSelectedPaperId('');
     }
-  }, [availablePapersForSemester, selectedPaperId]);
+  }, [filteredPapersForSemester, selectedPaperId]);
 
   const editingSubmission = useMemo(
     () => submissions.find((s) => s.id === editingId) || null,
     [submissions, editingId]
   );
+
+  const duplicateFileInFolder = useMemo(() => {
+    const candidateName = (processedPdf?.fileName || editingSubmission?.fileName || '').trim().toLowerCase();
+    if (!candidateName || !sessionId || !semesterId || !subject.trim()) return null;
+
+    const matchedPaper =
+      availablePapersForSemester.find((p) => p.id === selectedPaperId) ||
+      availablePapersForSemester.find(
+        (p) => p.paperCodeAndName === subject.trim() || (paperCode.trim() && p.paperCode === paperCode.trim())
+      );
+    const targetParentFolderId = (matchedPaper?.driveFolderId || '').trim();
+    const selectedSession = sessions.find((sess) => sess.id === sessionId);
+    const ancestorFolderIds = new Set(
+      [selectedSession?.driveFolderId, selectedSemester?.driveFolderId]
+        .map((id) => (id || '').trim())
+        .filter(Boolean)
+    );
+    const targetSubjectLower = subject.trim().toLowerCase();
+    const targetPaperCodeLower = paperCode.trim().toLowerCase();
+    const targetCourseType = (courseType || matchedPaper?.courseType || '').trim().toUpperCase();
+    const candidateDriveName = buildDriveFileName(universityRollNo, studentName, candidateName).toLowerCase();
+
+    return (
+      submissions.find((s) => {
+        if (editingId && s.id === editingId) return false;
+
+        const existingParentFolderId = (s.driveFolderId || '').trim();
+        let sameParentFolder = false;
+
+        if (targetParentFolderId && existingParentFolderId) {
+          // Strict immediate parent Drive folder match only (never ancestor or sibling folders)
+          sameParentFolder = existingParentFolderId === targetParentFolderId;
+        } else {
+          // Never flag a file stored in an ancestor folder (e.g. Session or Semester folder) as a duplicate in this paper folder
+          if (existingParentFolderId && ancestorFolderIds.has(existingParentFolderId) && s.driveSyncStatus === 'synced') {
+            return false;
+          }
+          if (s.sessionId !== sessionId || s.semesterId !== semesterId) return false;
+          const existingCourseType = (s.courseType || '').trim().toUpperCase();
+          if (targetCourseType !== existingCourseType) return false;
+          sameParentFolder =
+            (Boolean(targetPaperCodeLower) &&
+              (s.paperCode || '').trim().toLowerCase() === targetPaperCodeLower) ||
+            s.subject.trim().toLowerCase() === targetSubjectLower;
+        }
+
+        if (!sameParentFolder) return false;
+
+        const existingNameLower = s.fileName.trim().toLowerCase();
+        const existingDriveName = buildDriveFileName(s.universityRollNo, s.studentName, s.fileName).toLowerCase();
+
+        return (
+          existingNameLower === candidateName ||
+          existingNameLower === candidateDriveName ||
+          existingDriveName === candidateDriveName
+        );
+      }) || null
+    );
+  }, [
+    processedPdf,
+    editingSubmission,
+    editingId,
+    sessionId,
+    semesterId,
+    sessions,
+    selectedSemester,
+    subject,
+    paperCode,
+    courseType,
+    universityRollNo,
+    studentName,
+    selectedPaperId,
+    availablePapersForSemester,
+    submissions,
+  ]);
 
   const filteredSubmissions = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -393,7 +636,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
 
   const resetForm = () => {
     setEditingId(null);
-    setSelectedCourseType('all');
+    setSelectedCourseType('');
     setSelectedPaperId('');
     setCourseType('');
     setPaperCode('');
@@ -415,15 +658,16 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
     setCollegeRollNo(sub.collegeRollNo);
     setUniversityRollNo(sub.universityRollNo);
     setStudentEmail(sub.ownerEmail || '');
-    setCourseType(sub.courseType || '');
-    setPaperCode(sub.paperCode || '');
-    setSelectedCourseType(sub.courseType || 'all');
     const matchedPaper = papers.find(
       (p) =>
         p.sessionId === sub.sessionId &&
         p.semesterId === sub.semesterId &&
         (p.paperCodeAndName === sub.subject || (sub.paperCode && p.paperCode === sub.paperCode))
     );
+    const resolvedCategory = (sub.courseType || matchedPaper?.courseType || '') as '' | CourseType;
+    setCourseType(resolvedCategory);
+    setPaperCode(sub.paperCode || '');
+    setSelectedCourseType(resolvedCategory);
     setSelectedPaperId(matchedPaper ? matchedPaper.id : '');
     setSubject(sub.subject);
     setProfessorName(sub.professorName);
@@ -510,6 +754,9 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
     if (studentEmail.trim().length > LIMITS.EMAIL_MAX) {
       return 'Email address is too long.';
     }
+    if (!isPgStudent && !selectedCourseType) {
+      return 'Please select a Course Category (MAJOR, MINOR, SEC, or MDC).';
+    }
     if (subject.trim().length < LIMITS.SUBJECT_MIN || subject.trim().length > LIMITS.SUBJECT_MAX) {
       return 'Please choose a configured paper.';
     }
@@ -526,6 +773,14 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
     const validationErr = validateFields();
     if (validationErr) {
       setFeedback({ kind: 'error', text: validationErr });
+      return;
+    }
+
+    if (duplicateFileInFolder) {
+      setFeedback({
+        kind: 'warning',
+        text: `Warning: file already exist ("${duplicateFileInFolder.fileName}") in this folder. Please rename your file or edit the existing submission.`,
+      });
       return;
     }
 
@@ -549,10 +804,8 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
           (user.email.toLowerCase() === CENTRAL_DRIVE_EMAIL || isBootstrappedAdminEmail(user.email))
       );
 
-      const cleanRoll = collegeRollNo.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
-      const cleanSubj = subject.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
       const baseFileName = processedPdf?.fileName || editingSubmission?.fileName || 'submission.pdf';
-      const driveTargetName = `${cleanRoll}_${cleanSubj}_${baseFileName}`.slice(0, LIMITS.FILE_NAME_MAX);
+      const driveTargetName = buildDriveFileName(universityRollNo, studentName, baseFileName);
       const targetParity: SemesterParity | '' =
         targetSemester.semesterParity === 'Odd' || targetSemester.semesterParity === 'Even'
           ? targetSemester.semesterParity
@@ -624,6 +877,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
             driveFolderId = paperFolderId;
             driveWebViewLink = driveRes.driveWebViewLink;
             driveSyncStatus = 'synced';
+            fileName = driveTargetName;
           } else {
             driveSyncStatus = 'pending_drive_sync';
           }
@@ -681,7 +935,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
         resetForm();
       } else if (processedPdf) {
         let driveFileId = '';
-        let driveFolderId = targetSemester.driveFolderId || '';
+        let driveFolderId = matchedPaper?.driveFolderId || '';
         let driveWebViewLink = '';
         let driveSyncStatus: 'synced' | 'pending_drive_sync' = 'pending_drive_sync';
 
@@ -722,7 +976,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
             semesterId: targetSemester.id,
             sessionName: targetSession.name,
             semesterName: targetSemester.name,
-            fileName: processedPdf.fileName,
+            fileName: driveSyncStatus === 'synced' ? driveTargetName : processedPdf.fileName,
             originalSizeBytes: processedPdf.originalSizeBytes,
             compressedSizeBytes: processedPdf.compressedSizeBytes,
             wasCompressed: processedPdf.wasCompressed,
@@ -751,10 +1005,17 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
         resetForm();
       }
     } catch (err: unknown) {
-      setFeedback({
-        kind: 'error',
-        text: err instanceof Error ? err.message : 'Unable to save submission.',
-      });
+      if (err instanceof ApiError && (err.status === 409 || err.code === 'FILE_ALREADY_EXISTS')) {
+        setFeedback({
+          kind: 'warning',
+          text: 'Warning: file already exist in this folder. Please rename your PDF file before uploading.',
+        });
+      } else {
+        setFeedback({
+          kind: 'error',
+          text: err instanceof Error ? err.message : 'Unable to save submission.',
+        });
+      }
     } finally {
       setSubmitting(false);
       setConfirmSaveOpen(false);
@@ -766,6 +1027,13 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
     const err = validateFields();
     if (err) {
       setFeedback({ kind: 'error', text: err });
+      return;
+    }
+    if (duplicateFileInFolder) {
+      setFeedback({
+        kind: 'warning',
+        text: `Warning: file already exist ("${duplicateFileInFolder.fileName}") in this folder. Please rename your file or edit the existing submission.`,
+      });
       return;
     }
     if (editingSubmission) {
@@ -834,11 +1102,16 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
           className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-lg border text-sm ${
             feedback.kind === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : feedback.kind === 'warning'
+              ? 'bg-amber-50 border-amber-300 text-amber-950'
               : 'bg-red-50 border-red-200 text-red-900'
           }`}
         >
           <div className="space-y-1">
-            <div>{feedback.text}</div>
+            <div className="flex items-center gap-2">
+              {feedback.kind === 'warning' && <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />}
+              <span>{feedback.text}</span>
+            </div>
             {feedback.receiptId && (
               <div className="flex items-center gap-2 text-xs">
                 <span className="text-emerald-800">Receipt ID:</span>
@@ -886,7 +1159,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
               value={sessionId}
               onChange={(e) => {
                 setSessionId(e.target.value);
-                setSelectedCourseType('all');
+                setSelectedCourseType('');
                 setSelectedPaperId('');
                 setCourseType('');
                 setPaperCode('');
@@ -913,7 +1186,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
               value={semesterId}
               onChange={(e) => {
                 setSemesterId(e.target.value);
-                setSelectedCourseType('all');
+                setSelectedCourseType('');
                 setSelectedPaperId('');
                 setCourseType('');
                 setPaperCode('');
@@ -951,7 +1224,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-5">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-student-name">
               Student Full Name *
@@ -999,44 +1272,30 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
               className="w-full h-10 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
             />
           </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-student-email">
-              Email (Optional)
-            </label>
-            <input
-              id="sub-student-email"
-              type="email"
-              maxLength={LIMITS.EMAIL_MAX}
-              value={studentEmail}
-              onChange={(e) => setStudentEmail(e.target.value)}
-              placeholder="For Drive copy access"
-              className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-            />
-          </div>
         </div>
 
         <div className={`grid grid-cols-1 ${isPgStudent ? 'md:grid-cols-1' : 'md:grid-cols-3'} gap-5 pt-1`}>
           {!isPgStudent && (
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-course-type">
-                Course Category
+                Course Category *
               </label>
               <select
                 id="sub-course-type"
+                required
                 value={selectedCourseType}
                 disabled={availablePapersForSemester.length === 0}
                 onChange={(e) => {
-                  const nextCat = e.target.value as 'all' | CourseType;
+                  const nextCat = e.target.value as '' | CourseType;
                   setSelectedCourseType(nextCat);
                   setSelectedPaperId('');
                   setPaperCode('');
                   setSubject('');
-                  setCourseType(nextCat === 'all' ? '' : nextCat);
+                  setCourseType(nextCat);
                 }}
                 className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700 disabled:bg-slate-50"
               >
-                <option value="all">All Categories (MAJOR / MINOR / SEC / MDC)</option>
+                <option value="">SELECT COURSE CATEGORY</option>
                 {COURSE_TYPES.map((ct) => (
                   <option key={ct} value={ct}>
                     {ct}
@@ -1053,21 +1312,21 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
             <select
               id="sub-paper-select"
               required
-              disabled={availablePapersForSemester.length === 0 && !subject}
+              disabled={(!isPgStudent && !selectedCourseType) || (filteredPapersForSemester.length === 0 && !subject)}
               value={selectedPaperId || (subject ? '__legacy__' : '')}
               onChange={(e) => {
                 const nextId = e.target.value;
                 if (nextId === '__legacy__') return;
                 setSelectedPaperId(nextId);
-                const found = availablePapersForSemester.find((p) => p.id === nextId);
+                const found = filteredPapersForSemester.find((p) => p.id === nextId);
                 if (found) {
                   setSubject(found.paperCodeAndName);
-                  setCourseType(found.courseType || '');
+                  setCourseType(found.courseType || selectedCourseType || '');
                   setPaperCode(found.paperCode);
                 } else {
                   setSubject('');
                   setPaperCode('');
-                  setCourseType(selectedCourseType === 'all' ? '' : selectedCourseType);
+                  setCourseType(selectedCourseType);
                 }
               }}
               className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700 disabled:bg-slate-50"
@@ -1075,6 +1334,10 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
               <option value="">
                 {availablePapersForSemester.length === 0
                   ? 'No configured papers for this semester yet'
+                  : !isPgStudent && !selectedCourseType
+                  ? 'SELECT COURSE CATEGORY FIRST'
+                  : filteredPapersForSemester.length === 0
+                  ? `No configured ${selectedCourseType} papers for this semester`
                   : 'CHOOSE A CONFIGURED PAPER'}
               </option>
               {!selectedPaperId && subject && (
@@ -1175,6 +1438,15 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
           </div>
 
           {fileError && <p className="text-xs text-red-700 mt-2">{fileError}</p>}
+
+          {duplicateFileInFolder && (
+            <div className="mt-2.5 flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                <strong>Warning:</strong> file already exist (&ldquo;{duplicateFileInFolder.fileName}&rdquo;) in this folder. Please rename the file or edit your existing submission.
+              </span>
+            </div>
+          )}
 
           {processedPdf && (
             <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-emerald-800">

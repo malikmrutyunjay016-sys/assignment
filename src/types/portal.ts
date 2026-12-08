@@ -194,3 +194,25 @@ export function safeExternalUrl(url: string): string | null {
     return null;
   }
 }
+
+export function buildDriveFileName(
+  universityRollNo: string,
+  studentName: string,
+  fallbackFileName = 'submission.pdf'
+): string {
+  const cleanUniRoll = universityRollNo
+    .trim()
+    .replace(/[^a-zA-Z0-9-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  const cleanStudentName = studentName
+    .trim()
+    .replace(/[^a-zA-Z0-9-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  const parts = [cleanUniRoll, cleanStudentName].filter(Boolean);
+  const extMatch = fallbackFileName.trim().match(/(\.[a-zA-Z0-9]{1,8})$/);
+  const ext = extMatch ? extMatch[1].toLowerCase() : '.pdf';
+  const fallbackStem = fallbackFileName.trim().replace(/\.[^.]+$/, '') || 'submission';
+  const stem = parts.length > 0 ? parts.join('_') : fallbackStem;
+  const maxStemLen = Math.max(1, LIMITS.FILE_NAME_MAX - ext.length);
+  return `${stem.slice(0, maxStemLen)}${ext}`;
+}
