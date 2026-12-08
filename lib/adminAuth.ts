@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { createRemoteJWKSet, importPKCS8, jwtVerify, SignJWT } from 'jose';
 
 export interface VerifiedFirebaseUser {
   uid: string;
@@ -319,3 +319,120 @@ export function getAdminBearer(req: VercelRequest): AdminTokenPayload | null {
 export function escapeDriveQuery(val: string): string {
   return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
+
+// ============================================
+// SERVER-SIDE CENTRAL GOOGLE DRIVE CREDENTIALS
+// ============================================
+interface ParsedServiceAccount {
+  clientEmail: string;
+  privateKey: string;
+}
+
+let cachedServerDriveToken: string | null = null;
+let cachedServerDriveTokenExpiresAt = 0;
+
+function getServerDriveOAuthConfig(): {
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+} | null {
+  const clientId = stripMatchingQuotes((process.env.GOOGLE_DRIVE_CLIENT_ID || '').trim());
+  const clientSecret = stripMatchingQuotes((process.env.GOOGLE_DRIVE_CLIENT_SECRET || '').trim());
+  const refreshToken = stripMatchingQuotes((process.env.GOOGLE_DRIVE_REFRESH_TOKEN || '').trim());
+  if (!clientId || !clientSecret || !refreshToken) return null;
+  return { clientId, clientSecret, refreshToken };
+}
+
+function getServerServiceAccountConfig(): ParsedServiceAccount | null {
+  const rawJson = (process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson) as { client_email?: string; private_key?: string };
+      const clientEmail = typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
+      const privateKey =
+        typeof parsed.private_key === 'string' ? parsed.private_key.replace(/\\n/g, '\n').trim() : '';
+      if (clientEmail && privateKey) {
+        return { clientEmail, privateKey };
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  const clientEmail = stripMatchingQuotes((process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || '').trim());
+  const rawKey = stripMatchingQuotes((process.env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY || '').trim());
+  const privateKey = rawKey.replace(/\\n/g, '\n').trim();
+  if (clientEmail && privateKey) {
+    return { clientEmail, privateKey };
+  }
+  return null;
+}
+
+export function isServerDriveConfigured(): boolean {
+  return Boolean(getServerDriveOAuthConfig() || getServerServiceAccountConfig());
+}
+
+export async function getServerDriveAccessToken(): Promise<string | null> {
+  if (cachedServerDriveToken && Date.now() < cachedServerDriveTokenExpiresAt - 60_000) {
+    return cachedServerDriveToken;
+  }
+
+  const oauthCfg = getServerDriveOAuthConfig();
+  if (oauthCfg) {
+    const body = new URLSearchParams({
+      grant_type: 'refresh_token',
+      client_id: oauthCfg.clientId,
+      client_secret: oauthCfg.clientSecret,
+      refresh_token: oauthCfg.refreshToken,
+    });
+    const res = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+    if (!res.ok) {
+      return null;
+    }
+    const json = (await res.json()) as { access_token?: string; expires_in?: number };
+    if (!json.access_token) return null;
+    cachedServerDriveToken = json.access_token;
+    cachedServerDriveTokenExpiresAt = Date.now() + (Number(json.expires_in) || 3500) * 1000;
+    return cachedServerDriveToken;
+  }
+
+  const saCfg = getServerServiceAccountConfig();
+  if (saCfg) {
+    const key = await importPKCS8(saCfg.privateKey, 'RS256');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const assertion = await new SignJWT({
+      scope: 'https://www.googleapis.com/auth/drive',
+    })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT' })
+      .setIssuer(saCfg.clientEmail)
+      .setSubject(saCfg.clientEmail)
+      .setAudience('https://oauth2.googleapis.com/token')
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 3600)
+      .sign(key);
+
+    const body = new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion,
+    });
+    const res = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+    if (!res.ok) {
+      return null;
+    }
+    const json = (await res.json()) as { access_token?: string; expires_in?: number };
+    if (!json.access_token) return null;
+    cachedServerDriveToken = json.access_token;
+    cachedServerDriveTokenExpiresAt = Date.now() + (Number(json.expires_in) || 3500) * 1000;
+    return cachedServerDriveToken;
+  }
+
+  return null;
+}
+

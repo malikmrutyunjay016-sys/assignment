@@ -15,6 +15,13 @@ service cloud.firestore {
       return id is string && id.size() >= 20 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidDriveWebViewUrl(url) {
+      return url is string
+        && url.size() >= 25
+        && url.size() <= 512
+        && url.matches('^https://drive\\.google\\.com/[a-zA-Z0-9_\\-/?=&.%]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -329,6 +336,11 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin()
+          || (
+            incoming().driveSyncStatus == 'synced'
+            && isValidId(incoming().driveFileId)
+            && isValidDriveWebViewUrl(incoming().driveWebViewLink)
+          )
           || (incoming().driveSyncStatus == 'pending_drive_sync' && incoming().driveFileId == '' && incoming().driveWebViewLink == '')
         )
         && exists(/databases/$(database)/documents/sessions/$(incoming().sessionId))
@@ -347,21 +359,27 @@ service cloud.firestore {
             'stagedFileId', 'driveFileId', 'driveFolderId', 'driveWebViewLink',
             'driveSyncStatus', 'status', 'updatedAt'
           ])) ||
-          // Tier 2: No-login student edit via unguessable receipt ID (blocked once finalized; cannot spoof Drive links)
+          // Tier 2: Student edit via unguessable receipt ID (blocked once finalized; Drive links strictly locked to drive.google.com)
           (isHighEntropySubmissionId(submissionId)
             && existing().status != 'finalized'
             && incoming().status == 'submitted'
             && (
-              incoming().driveSyncStatus == 'pending_drive_sync'
-              || (incoming().driveFileId == existing().driveFileId && incoming().driveWebViewLink == existing().driveWebViewLink)
+              (
+                incoming().driveSyncStatus == 'synced'
+                && isValidId(incoming().driveFileId)
+                && isValidDriveWebViewUrl(incoming().driveWebViewLink)
+              )
+              || (
+                incoming().driveSyncStatus == 'pending_drive_sync'
+                && incoming().driveFileId == existing().driveFileId
+                && incoming().driveWebViewLink == existing().driveWebViewLink
+              )
             )
-            && incoming().driveFileId == existing().driveFileId
-            && incoming().driveWebViewLink == existing().driveWebViewLink
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'studentName', 'collegeRollNo', 'universityRollNo', 'ownerEmail', 'subject', 'courseType', 'paperCode', 'semesterParity', 'academicLevel', 'ugTrack', 'professorName',
               'documentType', 'sessionId', 'semesterId', 'sessionName', 'semesterName',
               'fileName', 'originalSizeBytes', 'compressedSizeBytes', 'wasCompressed',
-              'stagedFileId', 'driveFolderId',
+              'stagedFileId', 'driveFileId', 'driveFolderId', 'driveWebViewLink',
               'driveSyncStatus', 'status', 'updatedAt'
             ]))
         );

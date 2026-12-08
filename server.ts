@@ -8,6 +8,7 @@ import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import multer from 'multer';
+import { getServerDriveAccessToken, isServerDriveConfigured } from './lib/adminAuth.js';
 
 dotenv.config();
 
@@ -674,12 +675,25 @@ async function startServer() {
     return hdr.trim();
   }
 
+  app.get('/api/drive/status', (_req: Request, res: Response) => {
+    return res.json({ serverDriveConfigured: isServerDriveConfigured() });
+  });
+
   app.post('/api/drive/ensure-folder', async (req: Request, res: Response) => {
     const caller = await verifyFirebaseCaller(req);
-    if (!caller) return res.status(401).json({ error: 'Sign in with Google first.' });
+    const clientDriveToken = getDriveToken(req);
 
-    const driveToken = getDriveToken(req);
-    if (!driveToken) return res.status(401).json({ error: 'Google Drive authorization token missing.' });
+    let driveToken = caller && clientDriveToken ? clientDriveToken : '';
+    if (!driveToken && isServerDriveConfigured()) {
+      driveToken = (await getServerDriveAccessToken()) || '';
+    }
+    if (!driveToken) {
+      return res.status(401).json({
+        error:
+          'Google Drive authorization required. Sign in with Google Drive or configure server-side Google Drive credentials to enable automatic uploads.',
+        code: 'DRIVE_AUTH_REQUIRED',
+      });
+    }
 
     const folderName = typeof req.body?.folderName === 'string' ? req.body.folderName.trim().slice(0, 120) : '';
     const parentId = typeof req.body?.parentId === 'string' ? req.body.parentId.trim() : '';
@@ -752,16 +766,33 @@ async function startServer() {
   // Upload or update staged compressed PDF into Google Drive with restricted permissions
   app.post('/api/drive/upload-staged', async (req: Request, res: Response) => {
     const caller = await verifyFirebaseCaller(req);
-    if (!caller) return res.status(401).json({ error: 'Sign in with Google first.' });
+    const adminSession = getAdminBearer(req);
+    const clientDriveToken = getDriveToken(req);
 
-    const driveToken = getDriveToken(req);
-    if (!driveToken) return res.status(401).json({ error: 'Google Drive authorization token missing.' });
+    let driveToken = caller && clientDriveToken ? clientDriveToken : '';
+    let usingServerToken = false;
+    if (!driveToken && isServerDriveConfigured()) {
+      const serverToken = await getServerDriveAccessToken();
+      if (serverToken) {
+        driveToken = serverToken;
+        usingServerToken = true;
+      }
+    }
+    if (!driveToken) {
+      return res.status(401).json({
+        error: 'Central Google Drive credentials are not configured on the server.',
+        code: 'DRIVE_AUTH_REQUIRED',
+      });
+    }
 
     const stagedFileId = typeof req.body?.stagedFileId === 'string' ? req.body.stagedFileId.trim() : '';
     const folderId = typeof req.body?.folderId === 'string' ? req.body.folderId.trim() : '';
     const targetFileName = sanitizeFilename(typeof req.body?.targetFileName === 'string' ? req.body.targetFileName : 'submission.pdf');
     const studentEmail = typeof req.body?.studentEmail === 'string' ? req.body.studentEmail.trim().toLowerCase() : '';
-    const existingDriveFileId = typeof req.body?.existingDriveFileId === 'string' ? req.body.existingDriveFileId.trim() : '';
+    const rawExistingDriveFileId =
+      typeof req.body?.existingDriveFileId === 'string' ? req.body.existingDriveFileId.trim() : '';
+    // Only allow in-place overwrite of an existing Drive file when caller is an authenticated Firebase user or verified Admin
+    const existingDriveFileId = usingServerToken && !caller && !adminSession ? '' : rawExistingDriveFileId;
 
     if (!SAFE_ID_REGEX.test(stagedFileId)) {
       return res.status(400).json({ error: 'Invalid staged file ID.' });
@@ -776,12 +807,16 @@ async function startServer() {
     const pdfPath = confinePath(VAULT_DIR, `${stagedFileId}.pdf`);
     const metaPath = confinePath(VAULT_DIR, `${stagedFileId}.meta.json`);
     const rawPdfBase64 = typeof req.body?.pdfBase64 === 'string' ? req.body.pdfBase64.trim() : '';
-    const callerEmail = (caller.email || '').toLowerCase();
+    const callerEmail = (caller?.email || '').toLowerCase();
 
     let pdfBytes: Buffer;
     if (fs.existsSync(pdfPath) && fs.existsSync(metaPath)) {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as VaultMetadata;
-      const canUpload = meta.ownerUid === caller.uid || BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail);
+      const canUpload =
+        Boolean(adminSession) ||
+        (usingServerToken && meta.ownerUid === 'student_portal') ||
+        (caller && meta.ownerUid === caller.uid) ||
+        BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail);
       if (!canUpload) {
         return res.status(403).json({ error: 'Permission denied to upload this document.' });
       }
@@ -969,13 +1004,18 @@ async function startServer() {
     }
   });
 
-  // Stream a Drive file securely using caller's verified OAuth token
+  // Stream a Drive file securely using caller's verified OAuth token or Admin server Drive token
   app.get('/api/drive/download/:driveFileId', async (req: Request, res: Response) => {
     const caller = await verifyFirebaseCaller(req);
-    if (!caller) return res.status(401).json({ error: 'Sign in required.' });
+    const adminSession = getAdminBearer(req);
+    if (!caller && !adminSession) return res.status(401).json({ error: 'Authentication required.' });
 
-    const driveToken = getDriveToken(req);
-    if (!driveToken) return res.status(401).json({ error: 'Drive token required.' });
+    const clientDriveToken = getDriveToken(req);
+    let driveToken = caller && clientDriveToken ? clientDriveToken : '';
+    if (!driveToken && (adminSession || (caller && BOOTSTRAPPED_ADMIN_EMAILS.has(caller.email.toLowerCase()))) && isServerDriveConfigured()) {
+      driveToken = (await getServerDriveAccessToken()) || '';
+    }
+    if (!driveToken) return res.status(401).json({ error: 'Google Drive credentials are not active on this server.' });
 
     const { driveFileId } = req.params;
     if (!SAFE_ID_REGEX.test(driveFileId)) {
@@ -1002,10 +1042,15 @@ async function startServer() {
 
   app.delete('/api/drive/file/:driveFileId', async (req: Request, res: Response) => {
     const caller = await verifyFirebaseCaller(req);
-    if (!caller) return res.status(401).json({ error: 'Sign in required.' });
+    const adminSession = getAdminBearer(req);
+    if (!caller && !adminSession) return res.status(401).json({ error: 'Authentication required.' });
 
-    const driveToken = getDriveToken(req);
-    if (!driveToken) return res.status(401).json({ error: 'Drive token required.' });
+    const clientDriveToken = getDriveToken(req);
+    let driveToken = caller && clientDriveToken ? clientDriveToken : '';
+    if (!driveToken && (adminSession || (caller && BOOTSTRAPPED_ADMIN_EMAILS.has(caller.email.toLowerCase()))) && isServerDriveConfigured()) {
+      driveToken = (await getServerDriveAccessToken()) || '';
+    }
+    if (!driveToken) return res.status(401).json({ error: 'Google Drive credentials are not active on this server.' });
 
     const { driveFileId } = req.params;
     if (!SAFE_ID_REGEX.test(driveFileId)) {
@@ -1031,10 +1076,15 @@ async function startServer() {
 
   app.post('/api/drive/sync-files', async (req: Request, res: Response) => {
     const caller = await verifyFirebaseCaller(req);
-    if (!caller) return res.status(401).json({ error: 'Sign in with Google first.' });
+    const adminSession = getAdminBearer(req);
+    if (!caller && !adminSession) return res.status(401).json({ error: 'Admin authentication required.' });
 
-    const driveToken = getDriveToken(req);
-    if (!driveToken) return res.status(401).json({ error: 'Google Drive authorization token missing.' });
+    const clientDriveToken = getDriveToken(req);
+    let driveToken = caller && clientDriveToken ? clientDriveToken : '';
+    if (!driveToken && (adminSession || (caller && BOOTSTRAPPED_ADMIN_EMAILS.has(caller.email.toLowerCase()))) && isServerDriveConfigured()) {
+      driveToken = (await getServerDriveAccessToken()) || '';
+    }
+    if (!driveToken) return res.status(401).json({ error: 'Google Drive credentials are not active on this server.' });
 
     const verifyOnly = req.body?.verifyOnly === true;
     const requestedRootId = typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.trim() : '';

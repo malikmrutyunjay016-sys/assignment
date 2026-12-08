@@ -55,8 +55,8 @@ export function PdfPreviewModal({ submission, adminToken, vaultToken, onClose }:
           }
         }
 
-        if (submission.driveFileId && getDriveAccessToken()) {
-          activeUrl = await fetchDrivePdfBlobUrl(submission.driveFileId);
+        if (submission.driveFileId && (getDriveAccessToken() || adminToken)) {
+          activeUrl = await fetchDrivePdfBlobUrl(submission.driveFileId, adminToken);
           if (!cancelled) setBlobUrl(activeUrl);
           return;
         }

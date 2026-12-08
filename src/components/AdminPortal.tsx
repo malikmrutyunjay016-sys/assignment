@@ -40,6 +40,7 @@ import {
   deleteVaultFile,
   ensureDriveFolder,
   getAdminStatus,
+  getDriveServerStatus,
   loginAdmin,
   loginAdminWithGoogle,
   registerAdminWithKeyword,
@@ -67,6 +68,7 @@ import {
   isBootstrappedAdminEmail,
   LIMITS,
   safeExternalUrl,
+  SEMESTER_NAME_OPTIONS,
   SEMESTER_PARITIES,
   SemesterParity,
   StudentRosterEntry,
@@ -139,7 +141,7 @@ export function AdminPortal({
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
   // Admin Workspace state
-  const [activeTab, setActiveTab] = useState<AdminTab>('sessions');
+  const [activeTab, setActiveTab] = useState<AdminTab>('submissions');
   const [sessions, setSessions] = useState<AcademicSession[]>([]);
   const [semesters, setSemesters] = useState<AcademicSemester[]>([]);
   const [papers, setPapers] = useState<AcademicPaper[]>([]);
@@ -171,7 +173,6 @@ export function AdminPortal({
   const [autoSyncDrive, setAutoSyncDrive] = useState(true);
   const [syncingFromDrive, setSyncingFromDrive] = useState(false);
   const [lastDriveSyncAt, setLastDriveSyncAt] = useState<string | null>(null);
-  const [missingDriveReadScope, setMissingDriveReadScope] = useState(false);
   const [submissionsLoaded, setSubmissionsLoaded] = useState(false);
   const syncingFromDriveRef = useRef(false);
   const initialDriveAutoSyncedRef = useRef(false);
@@ -216,8 +217,24 @@ export function AdminPortal({
   // Submissions filters & preview
   const [subSearch, setSubSearch] = useState('');
   const [filterSessionId, setFilterSessionId] = useState('all');
-  const [filterSemesterId, setFilterSemesterId] = useState('all');
-  const [filterDriveSync, setFilterDriveSync] = useState<'all' | 'synced' | 'pending_drive_sync'>('all');
+  const [filterAcademicLevel, setFilterAcademicLevel] = useState<'all' | AcademicLevel>('all');
+  const [filterUgTrack, setFilterUgTrack] = useState<'all' | UgTrack>('all');
+  const [filterPaperName, setFilterPaperName] = useState('all');
+  const [filterProfessorName, setFilterProfessorName] = useState('all');
+  const [filterCourseType, setFilterCourseType] = useState<'all' | CourseType>('all');
+  const [serverDriveConfigured, setServerDriveConfigured] = useState(false);
+  const autoPushedPendingIdsRef = useRef<Set<string>>(new Set());
+  const autoPushingPendingRef = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    getDriveServerStatus().then((res) => {
+      if (active) setServerDriveConfigured(Boolean(res.serverDriveConfigured));
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const [previewSubmission, setPreviewSubmission] = useState<AssignmentSubmission | null>(null);
 
   // Explicit Confirmation modal state
@@ -258,6 +275,7 @@ export function AdminPortal({
   }, []);
 
   const isFirebaseAdmin = Boolean(user && user.emailVerified && isBootstrappedAdminEmail(user.email));
+  const driveConnected = hasDriveToken || serverDriveConfigured;
 
   useEffect(() => {
     latestDataRef.current = {
@@ -567,12 +585,73 @@ export function AdminPortal({
     );
   }, [students, studentSearch]);
 
+  const submissionPaperOptions = useMemo(() => {
+    const names = new Set<string>();
+    for (const p of papers) {
+      if (filterSessionId !== 'all' && p.sessionId !== filterSessionId) continue;
+      const sem = semesters.find((s) => s.id === p.semesterId);
+      const level = p.academicLevel || sem?.academicLevel || '';
+      const track = level === 'PG' ? '' : p.ugTrack || sem?.ugTrack || '';
+      if (filterAcademicLevel !== 'all' && level !== filterAcademicLevel) continue;
+      if (filterUgTrack !== 'all' && track !== filterUgTrack) continue;
+      if (filterCourseType !== 'all' && (p.courseType || '') !== filterCourseType) continue;
+      const label = (p.paperCodeAndName || p.paperName || '').trim();
+      if (label) names.add(label);
+    }
+    for (const sub of submissions) {
+      if (filterSessionId !== 'all' && sub.sessionId !== filterSessionId) continue;
+      const sem = semesters.find((s) => s.id === sub.semesterId);
+      const level = sub.academicLevel || sem?.academicLevel || '';
+      const track = level === 'PG' ? '' : sub.ugTrack || sem?.ugTrack || '';
+      if (filterAcademicLevel !== 'all' && level !== filterAcademicLevel) continue;
+      if (filterUgTrack !== 'all' && track !== filterUgTrack) continue;
+      if (filterCourseType !== 'all' && (sub.courseType || '') !== filterCourseType) continue;
+      const label = (sub.subject || '').trim();
+      if (label) names.add(label);
+    }
+    if (filterPaperName !== 'all' && filterPaperName.trim()) {
+      names.add(filterPaperName.trim());
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }, [
+    papers,
+    submissions,
+    semesters,
+    filterSessionId,
+    filterAcademicLevel,
+    filterUgTrack,
+    filterCourseType,
+    filterPaperName,
+  ]);
+
+  const submissionProfessorOptions = useMemo(() => {
+    const names = new Set<string>();
+    for (const prof of professors) {
+      const n = (prof.name || '').trim();
+      if (n) names.add(n);
+    }
+    for (const sub of submissions) {
+      const n = (sub.professorName || '').trim();
+      if (n) names.add(n);
+    }
+    if (filterProfessorName !== 'all' && filterProfessorName.trim()) {
+      names.add(filterProfessorName.trim());
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }, [professors, submissions, filterProfessorName]);
+
   const filteredSubmissions = useMemo(() => {
     const q = subSearch.trim().toLowerCase();
     return submissions.filter((sub) => {
       if (filterSessionId !== 'all' && sub.sessionId !== filterSessionId) return false;
-      if (filterSemesterId !== 'all' && sub.semesterId !== filterSemesterId) return false;
-      if (filterDriveSync !== 'all' && sub.driveSyncStatus !== filterDriveSync) return false;
+      const matchedSem = semesters.find((sem) => sem.id === sub.semesterId);
+      const academicLevelLabel = sub.academicLevel || matchedSem?.academicLevel || '';
+      const ugTrackLabel = academicLevelLabel === 'PG' ? '' : sub.ugTrack || matchedSem?.ugTrack || '';
+      if (filterAcademicLevel !== 'all' && academicLevelLabel !== filterAcademicLevel) return false;
+      if (filterUgTrack !== 'all' && ugTrackLabel !== filterUgTrack) return false;
+      if (filterPaperName !== 'all' && (sub.subject || '').trim() !== filterPaperName) return false;
+      if (filterProfessorName !== 'all' && (sub.professorName || '').trim() !== filterProfessorName) return false;
+      if (filterCourseType !== 'all' && (sub.courseType || '') !== filterCourseType) return false;
       if (!q) return true;
       return (
         sub.studentName.toLowerCase().includes(q) ||
@@ -585,7 +664,17 @@ export function AdminPortal({
         sub.fileName.toLowerCase().includes(q)
       );
     });
-  }, [submissions, subSearch, filterSessionId, filterSemesterId, filterDriveSync]);
+  }, [
+    submissions,
+    semesters,
+    subSearch,
+    filterSessionId,
+    filterAcademicLevel,
+    filterUgTrack,
+    filterPaperName,
+    filterProfessorName,
+    filterCourseType,
+  ]);
 
   // ============================================
   // ADMIN CREDENTIAL HANDLERS
@@ -642,12 +731,12 @@ export function AdminPortal({
   // ============================================
   const ensureRootDriveFolder = async (): Promise<DriveConfiguration> => {
     if (!user?.email) throw new Error('Google sign-in required.');
-    const rootFolder = await ensureDriveFolder(CENTRAL_DRIVE_ROOT_FOLDER);
+    const rootFolder = await ensureDriveFolder(CENTRAL_DRIVE_ROOT_FOLDER, undefined, adminToken);
     const cfg: DriveConfiguration = {
       rootFolderId: rootFolder.id,
       rootFolderName: rootFolder.name,
       rootFolderUrl: rootFolder.webViewLink,
-      connectedEmail: user.email.toLowerCase(),
+      connectedEmail: serverDriveConfigured ? CENTRAL_DRIVE_EMAIL : user.email.toLowerCase(),
       updatedByUid: user.uid,
       updatedAt: serverTimestamp(),
     };
@@ -660,8 +749,11 @@ export function AdminPortal({
   };
 
   const handleInitializeDriveRoot = async () => {
-    if (!hasDriveToken) {
-      setFeedback({ kind: 'error', text: 'Sign in with Google to authorize Drive folder creation.' });
+    if (!driveConnected) {
+      setFeedback({
+        kind: 'error',
+        text: 'Central Google Drive credentials are not configured on the server.',
+      });
       return;
     }
     setSyncingDrive(true);
@@ -681,7 +773,7 @@ export function AdminPortal({
 
   const provisionSessionFolder = async (session: AcademicSession): Promise<string> => {
     const rootId = driveConfig?.rootFolderId || (await ensureRootDriveFolder()).rootFolderId;
-    const folder = await ensureDriveFolder(`Session ${session.name}`, rootId);
+    const folder = await ensureDriveFolder(`Session ${session.name}`, rootId, adminToken);
     try {
       await updateDoc(doc(db, 'sessions', session.id), {
         driveFolderId: folder.id,
@@ -699,18 +791,18 @@ export function AdminPortal({
     if (!parentSession) throw new Error('Parent session not found.');
     const sessionFolderId = parentSession.driveFolderId || (await provisionSessionFolder(parentSession));
     const termFolderName = semester.semesterParity === 'Even' ? 'Even Semesters' : 'Odd Semesters';
-    const termFolder = await ensureDriveFolder(termFolderName, sessionFolderId);
+    const termFolder = await ensureDriveFolder(termFolderName, sessionFolderId, adminToken);
     const levelFolderName = semester.academicLevel || 'UG';
-    const levelFolder = await ensureDriveFolder(levelFolderName, termFolder.id);
+    const levelFolder = await ensureDriveFolder(levelFolderName, termFolder.id, adminToken);
 
     let targetParentFolderId = levelFolder.id;
     const effectiveUgTrack = semester.academicLevel === 'UG' && semester.ugTrack ? semester.ugTrack : '';
     if (effectiveUgTrack) {
-      const trackFolder = await ensureDriveFolder(effectiveUgTrack, levelFolder.id);
+      const trackFolder = await ensureDriveFolder(effectiveUgTrack, levelFolder.id, adminToken);
       targetParentFolderId = trackFolder.id;
     }
 
-    const folder = await ensureDriveFolder(semester.name, targetParentFolderId);
+    const folder = await ensureDriveFolder(semester.name, targetParentFolderId, adminToken);
     try {
       await updateDoc(doc(db, 'semesters', semester.id), {
         driveFolderId: folder.id,
@@ -758,9 +850,9 @@ export function AdminPortal({
     try {
       let driveFolderId = '';
       let driveFolderUrl = '';
-      if (hasDriveToken) {
+      if (driveConnected) {
         const rootId = driveConfig?.rootFolderId || (await ensureRootDriveFolder()).rootFolderId;
-        const folder = await ensureDriveFolder(`Session ${name}`, rootId);
+        const folder = await ensureDriveFolder(`Session ${name}`, rootId, adminToken);
         driveFolderId = folder.id;
         driveFolderUrl = folder.webViewLink;
 
@@ -796,7 +888,7 @@ export function AdminPortal({
         kind: 'success',
         text: driveFolderId
           ? `Created session "${name}" with Google Drive folder.`
-          : `Created session "${name}". Connect Google Drive to provision its folder.`,
+          : `Created session "${name}".`,
       });
     } catch (err: unknown) {
       setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Failed to create session.' });
@@ -849,19 +941,19 @@ export function AdminPortal({
     try {
       let driveFolderId = '';
       let driveFolderUrl = '';
-      if (hasDriveToken) {
+      if (driveConnected) {
         const parentDriveId = parentSession.driveFolderId || (await provisionSessionFolder(parentSession));
         const termFolderName = newSemParity === 'Even' ? 'Even Semesters' : 'Odd Semesters';
-        const termFolder = await ensureDriveFolder(termFolderName, parentDriveId);
-        const levelFolder = await ensureDriveFolder(newSemAcademicLevel, termFolder.id);
+        const termFolder = await ensureDriveFolder(termFolderName, parentDriveId, adminToken);
+        const levelFolder = await ensureDriveFolder(newSemAcademicLevel, termFolder.id, adminToken);
 
         let targetParentId = levelFolder.id;
         if (effectiveUgTrack) {
-          const trackFolder = await ensureDriveFolder(effectiveUgTrack, levelFolder.id);
+          const trackFolder = await ensureDriveFolder(effectiveUgTrack, levelFolder.id, adminToken);
           targetParentId = trackFolder.id;
         }
 
-        const folder = await ensureDriveFolder(name, targetParentId);
+        const folder = await ensureDriveFolder(name, targetParentId, adminToken);
         driveFolderId = folder.id;
         driveFolderUrl = folder.webViewLink;
 
@@ -1066,15 +1158,15 @@ export function AdminPortal({
     try {
       let driveFolderId = '';
       let driveFolderUrl = '';
-      if (hasDriveToken) {
+      if (driveConnected) {
         const semesterFolderId = parentSemester.driveFolderId || (await provisionSemesterFolder(parentSemester));
         let targetParentId = semesterFolderId;
         if (!isPg) {
-          const categoryFolder = await ensureDriveFolder(newPaperCourseType, semesterFolderId);
+          const categoryFolder = await ensureDriveFolder(newPaperCourseType, semesterFolderId, adminToken);
           targetParentId = categoryFolder.id;
         }
         const paperFolderName = `(${code}, ${title})`;
-        const paperFolder = await ensureDriveFolder(paperFolderName, targetParentId);
+        const paperFolder = await ensureDriveFolder(paperFolderName, targetParentId, adminToken);
         driveFolderId = paperFolder.id;
         driveFolderUrl = paperFolder.webViewLink;
 
@@ -1458,8 +1550,8 @@ export function AdminPortal({
   // SUBMISSION SYNC, STATUS & EXPORT
   // ============================================
   const syncSingleSubmissionToDrive = async (sub: AssignmentSubmission) => {
-    if (!hasDriveToken) {
-      throw new Error('Sign in with Google Drive authorization first.');
+    if (!driveConnected) {
+      throw new Error('Central Google Drive credentials are not configured on the server.');
     }
     if (!sub.stagedFileId) {
       throw new Error('No compressed PDF found in staging vault for this submission.');
@@ -1483,7 +1575,7 @@ export function AdminPortal({
       let targetParentFolderId = semesterFolderId;
       if (!isPg) {
         const courseCategory = sub.courseType || matchedPaper?.courseType || 'MAJOR';
-        const categoryFolder = await ensureDriveFolder(courseCategory, semesterFolderId);
+        const categoryFolder = await ensureDriveFolder(courseCategory, semesterFolderId, adminToken);
         targetParentFolderId = categoryFolder.id;
       }
 
@@ -1495,7 +1587,7 @@ export function AdminPortal({
         (rawSubject.startsWith(prefix) ? rawSubject.slice(prefix.length).trim() : rawSubject) ||
         'Subject';
       const paperFolderName = `(${pCode}, ${pName})`;
-      const paperFolder = await ensureDriveFolder(paperFolderName, targetParentFolderId);
+      const paperFolder = await ensureDriveFolder(paperFolderName, targetParentFolderId, adminToken);
       folderId = paperFolder.id;
     }
 
@@ -1554,6 +1646,7 @@ export function AdminPortal({
       studentEmail: sub.ownerEmail,
       existingDriveFileId: sub.driveFileId && sub.driveFolderId === folderId ? sub.driveFileId : undefined,
       pdfBase64,
+      adminToken,
     });
 
     try {
@@ -1631,7 +1724,7 @@ export function AdminPortal({
 
   const syncFromGoogleDrive = useCallback(
     async (mode: 'auto' | 'manual') => {
-      if (!user || !hasDriveToken || !isFirebaseAdmin || !adminToken) return;
+      if (!user || !driveConnected || !isFirebaseAdmin || !adminToken) return;
       if (syncingFromDriveRef.current) return;
 
       syncingFromDriveRef.current = true;
@@ -1666,9 +1759,8 @@ export function AdminPortal({
           rootFolderName: CENTRAL_DRIVE_ROOT_FOLDER,
           folderIds: knownFolderIds,
           trackedDriveFileIds,
+          adminToken,
         });
-
-        setMissingDriveReadScope(syncRes.hasReadonlyScope === false);
 
         // Automatically persist discovered root folder config if not yet stored
         if (syncRes.rootFolder && snapshot.driveConfig?.rootFolderId !== syncRes.rootFolder.id) {
@@ -2100,12 +2192,12 @@ export function AdminPortal({
         setSyncingFromDrive(false);
       }
     },
-    [adminToken, hasDriveToken, isFirebaseAdmin, user]
+    [adminToken, driveConnected, isFirebaseAdmin, user]
   );
 
-  // Automatic Google Drive sync once initial submissions load, every 8s while visible, and immediately on tab focus/visibility return
+  // Automatic Google Drive sync once initial submissions load, every 20s while visible, and immediately on tab focus/visibility return
   useEffect(() => {
-    if (!adminToken || !isFirebaseAdmin || !hasDriveToken || !autoSyncDrive || !submissionsLoaded) {
+    if (!adminToken || !isFirebaseAdmin || !driveConnected || !autoSyncDrive || !submissionsLoaded) {
       return;
     }
 
@@ -2139,7 +2231,45 @@ export function AdminPortal({
       window.removeEventListener('focus', triggerImmediateSync);
       document.removeEventListener('visibilitychange', triggerImmediateSync);
     };
-  }, [adminToken, isFirebaseAdmin, hasDriveToken, autoSyncDrive, submissionsLoaded, syncFromGoogleDrive]);
+  }, [adminToken, isFirebaseAdmin, driveConnected, autoSyncDrive, submissionsLoaded, syncFromGoogleDrive]);
+
+  // Automatically upload any legacy pending submissions to Google Drive (no manual queue)
+  useEffect(() => {
+    if (!adminToken || !isFirebaseAdmin || !submissionsLoaded) return;
+    if (!driveConnected) return;
+    if (autoPushingPendingRef.current) return;
+
+    const pendingToPush = submissions.filter(
+      (s) =>
+        s.driveSyncStatus === 'pending_drive_sync' &&
+        Boolean(s.stagedFileId) &&
+        !autoPushedPendingIdsRef.current.has(s.id)
+    );
+    if (pendingToPush.length === 0) return;
+
+    let cancelled = false;
+    autoPushingPendingRef.current = true;
+
+    (async () => {
+      try {
+        for (const sub of pendingToPush) {
+          if (cancelled) break;
+          autoPushedPendingIdsRef.current.add(sub.id);
+          try {
+            await syncSingleSubmissionToDrive(sub);
+          } catch {
+            // Keep failed legacy item from retrying endlessly in a loop during this session
+          }
+        }
+      } finally {
+        autoPushingPendingRef.current = false;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [adminToken, hasDriveToken, isFirebaseAdmin, serverDriveConfigured, submissions, submissionsLoaded]);
 
   const handleExportSubmissionsExcel = async () => {
     const wb = new ExcelJS.Workbook();
@@ -2152,6 +2282,8 @@ export function AdminPortal({
       { header: 'Session', key: 'sessionName', width: 14 },
       { header: 'Semester', key: 'semesterName', width: 14 },
       { header: 'Semester Term', key: 'semesterParity', width: 12 },
+      { header: 'UG / PG', key: 'academicLevel', width: 10 },
+      { header: 'NEP / AEDP', key: 'ugTrack', width: 12 },
       { header: 'Category', key: 'courseType', width: 12 },
       { header: 'Paper Code', key: 'paperCode', width: 16 },
       { header: 'Subject / Paper', key: 'subject', width: 28 },
@@ -2165,6 +2297,9 @@ export function AdminPortal({
       { header: 'Drive Link', key: 'driveLink', width: 36 },
     ];
     for (const s of filteredSubmissions) {
+      const matchedSem = semesters.find((sem) => sem.id === s.semesterId);
+      const academicLevelLabel = s.academicLevel || matchedSem?.academicLevel || '';
+      const ugTrackLabel = academicLevelLabel === 'PG' ? '' : s.ugTrack || matchedSem?.ugTrack || '';
       ws.addRow({
         studentName: s.studentName,
         collegeRollNo: s.collegeRollNo,
@@ -2173,6 +2308,8 @@ export function AdminPortal({
         sessionName: s.sessionName,
         semesterName: s.semesterName,
         semesterParity: s.semesterParity || '',
+        academicLevel: academicLevelLabel,
+        ugTrack: ugTrackLabel,
         courseType: s.courseType || '',
         paperCode: s.paperCode || '',
         subject: s.subject,
@@ -2441,7 +2578,7 @@ export function AdminPortal({
           </div>
           <h2 className="text-xl font-bold text-slate-900">Connect Authorized Google Account</h2>
           <p className="text-sm text-slate-600 leading-relaxed">
-            Sign in with <span className="font-mono text-slate-900">{CENTRAL_DRIVE_EMAIL}</span> (or the project administrator Google account) to provision session/semester folders in Google Drive and manage Firestore records.
+            Sign in with <span className="font-mono text-slate-900">{CENTRAL_DRIVE_EMAIL}</span> (or the project administrator Google account) to manage sessions, semesters, rosters, and submissions.
           </p>
           {user && !isFirebaseAdmin && (
             <div className="px-3.5 py-2.5 text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-lg">
@@ -2451,7 +2588,7 @@ export function AdminPortal({
           <GoogleSignInButton
             onClick={onGoogleSignIn}
             disabled={signingIn}
-            label="Sign in with Google Drive"
+            label="Sign in with Google"
           />
         </div>
       </section>
@@ -2471,8 +2608,8 @@ export function AdminPortal({
             <span className="text-slate-300">·</span>
             <span>Google Account: <strong className="text-slate-900">{user?.email}</strong></span>
             <span className="text-slate-300">·</span>
-            <span className={hasDriveToken ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
-              {hasDriveToken ? 'Google Drive Connected' : 'Drive Token Inactive (Re-sign in to sync)'}
+            <span className={driveConnected ? 'text-emerald-700 font-medium' : 'text-slate-500 font-medium'}>
+              {driveConnected ? 'Google Drive Connected' : 'Central Drive Not Configured'}
             </span>
           </div>
           <p className="text-xs text-slate-500">
@@ -2506,9 +2643,7 @@ export function AdminPortal({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          {!hasDriveToken ? (
-            <GoogleSignInButton onClick={onGoogleSignIn} disabled={signingIn} label="Authorize Google Drive" />
-          ) : (
+          {driveConnected && (
             <>
               <button
                 type="button"
@@ -2554,46 +2689,6 @@ export function AdminPortal({
         </div>
       </div>
 
-      {user?.email && user.email.toLowerCase() !== CENTRAL_DRIVE_EMAIL && (
-        <div className="px-4 py-3 text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <span>
-            You are currently authenticated with <strong>{user.email}</strong>. To create folders and store PDFs directly inside <strong>{CENTRAL_DRIVE_EMAIL}</strong>&apos;s Google Drive, switch Google accounts.
-          </span>
-          <button
-            type="button"
-            onClick={onGoogleSignIn}
-            className="text-xs font-medium text-amber-950 underline cursor-pointer whitespace-nowrap shrink-0"
-          >
-            Switch Google Account
-          </button>
-        </div>
-      )}
-
-      {missingDriveReadScope && hasDriveToken && (
-        <div className="px-4 py-3 text-xs bg-amber-50 border border-amber-300 text-amber-950 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <span className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
-            <span>
-              Your Google Drive sign-in currently has limited permission and cannot see files added directly in Google Drive. Click <strong>Reconnect Google Drive</strong> and approve Drive read access to sync all added/deleted files.
-            </span>
-          </span>
-          <button
-            type="button"
-            onClick={async () => {
-              const ok = await onGoogleSignIn();
-              if (ok) {
-                setMissingDriveReadScope(false);
-                void syncFromGoogleDrive('manual');
-              }
-            }}
-            disabled={signingIn}
-            className="px-3 py-1.5 text-xs font-medium text-amber-950 bg-amber-100 border border-amber-300 rounded-md hover:bg-amber-200 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
-          >
-            Reconnect Google Drive
-          </button>
-        </div>
-      )}
-
       {feedback && (
         <div
           className={`flex items-center justify-between gap-4 px-4 py-3 rounded-lg border text-sm ${
@@ -2623,6 +2718,15 @@ export function AdminPortal({
         <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
           <button
             type="button"
+            onClick={() => setActiveTab('submissions')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === 'submissions' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Submissions ({submissions.length})
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('sessions')}
             className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
               activeTab === 'sessions' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -2638,15 +2742,6 @@ export function AdminPortal({
             }`}
           >
             Papers & Courses ({papers.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('submissions')}
-            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-              activeTab === 'submissions' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Submissions ({submissions.length})
           </button>
           <button
             type="button"
@@ -2807,16 +2902,20 @@ export function AdminPortal({
                   <label className="block text-xs font-medium text-slate-700 mb-1" htmlFor="new-sem-name">
                     {newSemAcademicLevel === 'UG' ? '5. Semester Name *' : '4. Semester Name *'}
                   </label>
-                  <input
+                  <select
                     id="new-sem-name"
-                    type="text"
                     required
-                    maxLength={LIMITS.SEMESTER_NAME_MAX}
                     value={newSemName}
                     onChange={(e) => setNewSemName(e.target.value)}
-                    placeholder="e.g. Semester I"
                     className="w-full h-9 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                  />
+                  >
+                    <option value="">Select Semester</option>
+                    {SEMESTER_NAME_OPTIONS.map((semOption) => (
+                      <option key={semOption} value={semOption}>
+                        {semOption}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
               <button
@@ -2922,7 +3021,7 @@ export function AdminPortal({
                             ) : (
                               <button
                                 type="button"
-                                disabled={!hasDriveToken}
+                                disabled={!driveConnected}
                                 onClick={async () => {
                                   try {
                                     await provisionSemesterFolder(sem);
@@ -3593,11 +3692,9 @@ export function AdminPortal({
               </div>
 
               <select
+                aria-label="Filter by Session"
                 value={filterSessionId}
-                onChange={(e) => {
-                  setFilterSessionId(e.target.value);
-                  setFilterSemesterId('all');
-                }}
+                onChange={(e) => setFilterSessionId(e.target.value)}
                 className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg"
               >
                 <option value="all">All Sessions</option>
@@ -3609,28 +3706,82 @@ export function AdminPortal({
               </select>
 
               <select
-                value={filterSemesterId}
-                onChange={(e) => setFilterSemesterId(e.target.value)}
+                aria-label="Filter by UG / PG"
+                value={filterAcademicLevel}
+                onChange={(e) => {
+                  const nextLevel = e.target.value as 'all' | AcademicLevel;
+                  setFilterAcademicLevel(nextLevel);
+                  if (nextLevel === 'PG') {
+                    setFilterUgTrack('all');
+                    setFilterCourseType('all');
+                  }
+                }}
                 className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg"
               >
-                <option value="all">All Semesters</option>
-                {folderCatalogDedup.uniqueSemesters
-                  .filter((sem) => filterSessionId === 'all' || sem.sessionId === filterSessionId)
-                  .map((sem) => (
-                    <option key={sem.id} value={sem.id}>
-                      {sem.sessionName} · {sem.name} {sem.semesterParity ? `(${sem.semesterParity})` : ''}
-                    </option>
-                  ))}
+                <option value="all">UG / PG: All</option>
+                {ACADEMIC_LEVELS.map((level) => (
+                  <option key={level} value={level}>
+                    {level}
+                  </option>
+                ))}
               </select>
 
               <select
-                value={filterDriveSync}
-                onChange={(e) => setFilterDriveSync(e.target.value as 'all' | 'synced' | 'pending_drive_sync')}
-                className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg"
+                aria-label="Filter by NEP / AEDP"
+                value={filterUgTrack}
+                disabled={filterAcademicLevel === 'PG'}
+                onChange={(e) => setFilterUgTrack(e.target.value as 'all' | UgTrack)}
+                className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg disabled:bg-slate-50 disabled:text-slate-400"
               >
-                <option value="all">All Storage States</option>
-                <option value="synced">Stored in Drive</option>
-                <option value="pending_drive_sync">Pending Drive Sync</option>
+                <option value="all">NEP / AEDP: All</option>
+                {UG_TRACKS.map((track) => (
+                  <option key={track} value={track}>
+                    {track}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filter by Paper Name"
+                value={filterPaperName}
+                onChange={(e) => setFilterPaperName(e.target.value)}
+                className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg max-w-[220px]"
+              >
+                <option value="all">Paper Name: All</option>
+                {submissionPaperOptions.map((paperLabel) => (
+                  <option key={paperLabel} value={paperLabel}>
+                    {paperLabel}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filter by Submitted to"
+                value={filterProfessorName}
+                onChange={(e) => setFilterProfessorName(e.target.value)}
+                className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg max-w-[200px]"
+              >
+                <option value="all">Submitted to: All</option>
+                {submissionProfessorOptions.map((profName) => (
+                  <option key={profName} value={profName}>
+                    {profName}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filter by MAJOR / MINOR / MDC / SEC"
+                value={filterCourseType}
+                disabled={filterAcademicLevel === 'PG'}
+                onChange={(e) => setFilterCourseType(e.target.value as 'all' | CourseType)}
+                className="h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg disabled:bg-slate-50 disabled:text-slate-400"
+              >
+                <option value="all">MAJOR / MINOR / MDC / SEC: All</option>
+                {(['MAJOR', 'MINOR', 'MDC', 'SEC'] as CourseType[]).map((ct) => (
+                  <option key={ct} value={ct}>
+                    {ct}
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -3658,6 +3809,8 @@ export function AdminPortal({
                       <th className="py-2.5 px-4">Student & Roll Nos</th>
                       <th className="py-2.5 px-4">File & Subject</th>
                       <th className="py-2.5 px-4">Session / Semester</th>
+                      <th className="py-2.5 px-4">UG / PG</th>
+                      <th className="py-2.5 px-4">NEP / AEDP</th>
                       <th className="py-2.5 px-4 text-right">Size</th>
                       <th className="py-2.5 px-4">Drive Storage</th>
                       <th className="py-2.5 px-4">Review Status</th>
@@ -3667,6 +3820,10 @@ export function AdminPortal({
                   <tbody className="divide-y divide-slate-200 text-sm">
                     {filteredSubmissions.map((sub) => {
                       const safeDriveLink = safeExternalUrl(sub.driveWebViewLink);
+                      const matchedSem = semesters.find((s) => s.id === sub.semesterId);
+                      const academicLevelLabel = sub.academicLevel || matchedSem?.academicLevel || '';
+                      const ugTrackLabel =
+                        academicLevelLabel === 'PG' ? '' : sub.ugTrack || matchedSem?.ugTrack || '';
                       return (
                       <tr key={sub.id} className="hover:bg-slate-50/70">
                         <td className="py-3 px-4">
@@ -3705,6 +3862,12 @@ export function AdminPortal({
                             {sub.semesterParity ? ` (${sub.semesterParity})` : ''}
                           </div>
                         </td>
+                        <td className="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">
+                          {academicLevelLabel || '—'}
+                        </td>
+                        <td className="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">
+                          {ugTrackLabel || '—'}
+                        </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-xs">
                           <div className="text-slate-900">{formatBytes(sub.compressedSizeBytes)}</div>
                           {sub.wasCompressed && (
@@ -3717,7 +3880,7 @@ export function AdminPortal({
                           ) : (
                             <button
                               type="button"
-                              disabled={!hasDriveToken}
+                              disabled={!driveConnected}
                               onClick={async () => {
                                 try {
                                   await syncSingleSubmissionToDrive(sub);
@@ -3800,8 +3963,8 @@ export function AdminPortal({
                                   confirmLabel: 'Delete Permanently',
                                   destructive: true,
                                   onConfirm: async () => {
-                                    if (sub.driveFileId && hasDriveToken) {
-                                      await deleteDriveFile(sub.driveFileId).catch(() => undefined);
+                                    if (sub.driveFileId && driveConnected) {
+                                      await deleteDriveFile(sub.driveFileId, adminToken).catch(() => undefined);
                                     }
                                     if (sub.stagedFileId) {
                                       await deleteVaultFile(sub.stagedFileId, adminToken).catch(() => undefined);

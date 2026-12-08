@@ -35,6 +35,7 @@ import {
   deleteDriveFile,
   deleteVaultFile,
   ensureDriveFolder,
+  getDriveServerStatus,
   ProcessedPdfResponse,
   processPdfOnServer,
   syncFilesFromDrive,
@@ -48,7 +49,7 @@ import {
   AcademicSession,
   AssignmentSubmission,
   buildDriveFileName,
-  CENTRAL_DRIVE_EMAIL,
+  CENTRAL_DRIVE_ROOT_FOLDER,
   COURSE_TYPES,
   CourseType,
   DocumentType,
@@ -120,7 +121,23 @@ function saveStoredReceipts(receipts: StoredReceipt[]): void {
   }
 }
 
-export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: StudentPortalProps) {
+export function StudentPortal({
+  user,
+  hasDriveToken,
+  isAdminSession = false,
+}: StudentPortalProps) {
+  const [serverDriveConfigured, setServerDriveConfigured] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    getDriveServerStatus().then((res) => {
+      if (active) setServerDriveConfigured(Boolean(res.serverDriveConfigured));
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const isAdminUser = Boolean(
     isAdminSession || (user?.emailVerified && isBootstrappedAdminEmail(user.email))
   );
@@ -357,7 +374,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
   );
 
   useEffect(() => {
-    if (!user || !hasDriveToken || !trackedDriveIdsKey) return;
+    if (!user || (!hasDriveToken && !serverDriveConfigured) || !trackedDriveIdsKey) return;
 
     const verifyDeletedDriveFiles = async () => {
       if (driveVerifyBusyRef.current) return;
@@ -449,7 +466,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
       window.removeEventListener('focus', triggerOnReturn);
       document.removeEventListener('visibilitychange', triggerOnReturn);
     };
-  }, [user, hasDriveToken, trackedDriveIdsKey]);
+  }, [user, hasDriveToken, serverDriveConfigured, trackedDriveIdsKey]);
 
   // Map stagedFileId -> vaultToken from stored receipts
   const vaultTokenByFileId = useMemo(() => {
@@ -803,13 +820,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
 
     try {
       const normalizedEmail = (studentEmail.trim() || user?.email || '').toLowerCase().slice(0, LIMITS.EMAIL_MAX);
-      const canUploadDirectlyToCentralDrive = Boolean(
-        user?.email &&
-          user.emailVerified &&
-          hasDriveToken &&
-          targetSemester.driveFolderId &&
-          (user.email.toLowerCase() === CENTRAL_DRIVE_EMAIL || isBootstrappedAdminEmail(user.email))
-      );
+      const canAutoUploadToDrive = Boolean(serverDriveConfigured || hasDriveToken);
 
       const baseFileName = processedPdf?.fileName || editingSubmission?.fileName || 'submission.pdf';
       const driveTargetName = buildDriveFileName(universityRollNo, studentName, baseFileName);
@@ -828,7 +839,20 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
         if (matchedPaper?.driveFolderId) {
           return matchedPaper.driveFolderId;
         }
-        let targetParentId = targetSemester.driveFolderId;
+
+        let semesterFolderId = targetSemester.driveFolderId || '';
+        if (!semesterFolderId) {
+          let sessionFolderId = targetSession.driveFolderId || '';
+          if (!sessionFolderId) {
+            const rootFolder = await ensureDriveFolder(CENTRAL_DRIVE_ROOT_FOLDER);
+            const sessionFolder = await ensureDriveFolder(targetSession.name, rootFolder.id);
+            sessionFolderId = sessionFolder.id;
+          }
+          const semesterFolder = await ensureDriveFolder(targetSemester.name, sessionFolderId);
+          semesterFolderId = semesterFolder.id;
+        }
+
+        let targetParentId = semesterFolderId;
         if (targetSemester.academicLevel !== 'PG') {
           const courseCategory = courseType || matchedPaper?.courseType || 'MAJOR';
           const categoryFolder = await ensureDriveFolder(courseCategory, targetParentId);
@@ -863,14 +887,12 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
             await deleteDoc(doc(db, 'stagedPdfs', editingSubmission.stagedFileId)).catch(() => undefined);
           }
           stagedFileId = processedPdf.stagedFileId;
-          fileName = processedPdf.fileName;
           originalSizeBytes = processedPdf.originalSizeBytes;
           compressedSizeBytes = processedPdf.compressedSizeBytes;
           wasCompressed = processedPdf.wasCompressed;
 
-          if (canUploadDirectlyToCentralDrive) {
+          if (canAutoUploadToDrive) {
             const paperFolderId = await resolvePaperDriveFolder();
-
             const driveRes = await uploadStagedToDrive({
               stagedFileId,
               folderId: paperFolderId,
@@ -888,6 +910,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
             driveSyncStatus = 'synced';
             fileName = driveTargetName;
           } else {
+            fileName = driveTargetName;
             driveSyncStatus = 'pending_drive_sync';
           }
         }
@@ -914,16 +937,13 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
           compressedSizeBytes,
           wasCompressed,
           stagedFileId,
+          driveFileId,
           driveFolderId,
+          driveWebViewLink,
           driveSyncStatus,
           status: 'submitted',
           updatedAt: serverTimestamp(),
         };
-
-        if (canUploadDirectlyToCentralDrive) {
-          updatePayload.driveFileId = driveFileId;
-          updatePayload.driveWebViewLink = driveWebViewLink;
-        }
 
         const subRef = doc(db, 'submissions', editingSubmission.id);
         try {
@@ -954,8 +974,8 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
           kind: 'success',
           text:
             driveSyncStatus === 'synced'
-              ? 'Submission updated and synced to Google Drive.'
-              : 'Submission updated and staged securely for Google Drive sync.',
+              ? 'Submission updated and uploaded to Google Drive.'
+              : 'Submission updated and saved.',
           receiptId: editingSubmission.id,
         });
         resetForm();
@@ -965,9 +985,8 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
         let driveWebViewLink = '';
         let driveSyncStatus: 'synced' | 'pending_drive_sync' = 'pending_drive_sync';
 
-        if (canUploadDirectlyToCentralDrive) {
+        if (canAutoUploadToDrive) {
           const paperFolderId = await resolvePaperDriveFolder();
-
           const driveRes = await uploadStagedToDrive({
             stagedFileId: processedPdf.stagedFileId,
             folderId: paperFolderId,
@@ -1002,7 +1021,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
           semesterId: targetSemester.id,
           sessionName: targetSession.name,
           semesterName: targetSemester.name,
-          fileName: driveSyncStatus === 'synced' ? driveTargetName : processedPdf.fileName,
+          fileName: driveTargetName,
           originalSizeBytes: processedPdf.originalSizeBytes,
           compressedSizeBytes: processedPdf.compressedSizeBytes,
           wasCompressed: processedPdf.wasCompressed,
@@ -1011,7 +1030,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
           driveFolderId,
           driveWebViewLink,
           driveSyncStatus,
-          status: 'submitted',
+          status: 'submitted' as const,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
@@ -1023,7 +1042,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
             batch.set(newDocRef, submissionDocPayload);
             batch.set(doc(db, 'stagedPdfs', processedPdf.stagedFileId), {
               submissionId,
-              fileName: processedPdf.fileName.slice(0, 200),
+              fileName: driveTargetName.slice(0, 200),
               sizeBytes: rawBytes.length,
               pdfBytes: Bytes.fromUint8Array(rawBytes),
               createdAt: serverTimestamp(),
@@ -1041,8 +1060,8 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
           kind: 'success',
           text:
             driveSyncStatus === 'synced'
-              ? 'Assignment submitted and stored in Google Drive.'
-              : 'Assignment compressed (<= 700 KB) and submitted. Save your Receipt ID below to edit later from any device.',
+              ? 'Assignment uploaded directly to Google Drive.'
+              : 'Assignment uploaded and saved.',
           receiptId: submissionId,
         });
         resetForm();
@@ -1090,7 +1109,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
     if (!deleteTarget) return;
     setSubmitting(true);
     try {
-      if (deleteTarget.driveFileId && hasDriveToken) {
+      if (deleteTarget.driveFileId && (hasDriveToken || serverDriveConfigured)) {
         await deleteDriveFile(deleteTarget.driveFileId).catch(() => undefined);
       }
       if (deleteTarget.stagedFileId) {
@@ -1402,7 +1421,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
 
         <div>
           <label className="block text-xs font-medium text-slate-700 mb-1.5" htmlFor="sub-professor">
-            Faculty Name *
+            Submitting to *
           </label>
           <select
             id="sub-professor"
@@ -1454,7 +1473,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
               ) : (
                 <>
                   <FileUp className="w-4 h-4 text-blue-700" />
-                  <span>{processedPdf ? `Selected: ${processedPdf.fileName}` : 'Choose PDF file (up to 25 MB input)'}</span>
+                  <span>{processedPdf ? `Selected: ${processedPdf.fileName}` : 'Choose PDF file'}</span>
                 </>
               )}
               <input
@@ -1474,7 +1493,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
               className="px-6 py-3 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
             >
               {submitting
-                ? 'Saving...'
+                ? 'Uploading to Drive...'
                 : editingSubmission
                 ? 'Save Changes'
                 : 'Submit Document'}
@@ -1581,8 +1600,11 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
                   <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-600">
                     <th className="py-2.5 px-4">Subject & File</th>
                     <th className="py-2.5 px-4">Student & Roll Nos</th>
-                    <th className="py-2.5 px-4">Professor</th>
-                    <th className="py-2.5 px-4">Session / Semester</th>
+                    <th className="py-2.5 px-4">Submitted to</th>
+                    <th className="py-2.5 px-4">Session</th>
+                    <th className="py-2.5 px-4">Semester</th>
+                    <th className="py-2.5 px-4">UG / PG</th>
+                    <th className="py-2.5 px-4">NEP / AEDP</th>
                     <th className="py-2.5 px-4 text-right">Size</th>
                     <th className="py-2.5 px-4">Storage & Status</th>
                     {isAdminUser && <th className="py-2.5 px-4 text-right">Actions</th>}
@@ -1591,6 +1613,10 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
                 <tbody className="divide-y divide-slate-200 text-sm">
                   {filteredSubmissions.map((sub) => {
                     const locked = sub.status === 'finalized';
+                    const matchedSem = semesters.find((s) => s.id === sub.semesterId);
+                    const academicLevelLabel = sub.academicLevel || matchedSem?.academicLevel || '';
+                    const ugTrackLabel =
+                      academicLevelLabel === 'PG' ? '' : sub.ugTrack || matchedSem?.ugTrack || '';
                     return (
                       <tr key={sub.id} className="hover:bg-slate-50/70 transition-colors">
                         <td className="py-3 px-4">
@@ -1618,12 +1644,18 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
                           </div>
                         </td>
                         <td className="py-3 px-4 text-slate-700">{sub.professorName}</td>
-                        <td className="py-3 px-4 text-xs text-slate-700">
-                          <div>{sub.sessionName}</div>
-                          <div className="text-slate-500">
-                            {sub.semesterName}
-                            {sub.semesterParity ? ` (${sub.semesterParity})` : ''}
-                          </div>
+                        <td className="py-3 px-4 text-xs text-slate-700 whitespace-nowrap">
+                          {sub.sessionName}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-700 whitespace-nowrap">
+                          {sub.semesterName}
+                          {sub.semesterParity ? ` (${sub.semesterParity})` : ''}
+                        </td>
+                        <td className="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">
+                          {academicLevelLabel || '—'}
+                        </td>
+                        <td className="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">
+                          {ugTrackLabel || '—'}
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-800 whitespace-nowrap">
                           {formatBytes(sub.compressedSizeBytes)}
@@ -1634,7 +1666,7 @@ export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: S
                               sub.driveSyncStatus === 'synced' ? 'text-emerald-700' : 'text-amber-700'
                             }`}
                           >
-                            {sub.driveSyncStatus === 'synced' ? 'Stored in Drive' : 'Queued for Drive'}
+                            {sub.driveSyncStatus === 'synced' ? 'Stored in Drive' : 'Saved'}
                           </div>
                           <div className="text-slate-500 capitalize">{sub.status}</div>
                         </td>

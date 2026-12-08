@@ -44,6 +44,16 @@ export type CourseType = 'MAJOR' | 'MINOR' | 'SEC' | 'MDC';
 export type AcademicLevel = 'UG' | 'PG';
 
 export const SEMESTER_PARITIES: SemesterParity[] = ['Odd', 'Even'];
+export const SEMESTER_NAME_OPTIONS = [
+  '1st SEM',
+  '2nd SEM',
+  '3rd SEM',
+  '4th SEM',
+  '5th SEM',
+  '6th SEM',
+  '7th SEM',
+  '8th SEM',
+] as const;
 export const COURSE_TYPES: CourseType[] = ['MAJOR', 'MINOR', 'SEC', 'MDC'];
 export const ACADEMIC_LEVELS: AcademicLevel[] = ['UG', 'PG'];
 

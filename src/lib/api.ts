@@ -255,30 +255,44 @@ export async function deleteVaultFile(
   });
 }
 
+export async function getDriveServerStatus(): Promise<{ serverDriveConfigured: boolean }> {
+  try {
+    const res = await fetch('/api/drive/status');
+    if (!res.ok) return { serverDriveConfigured: false };
+    return await parseJsonOrThrow<{ serverDriveConfigured: boolean }>(res, '');
+  } catch {
+    return { serverDriveConfigured: false };
+  }
+}
+
 export async function ensureDriveFolder(
   folderName: string,
-  parentId?: string
+  parentId?: string,
+  adminToken?: string | null
 ): Promise<EnsureDriveFolderResponse> {
   const idToken = await getFirebaseIdToken();
   const driveToken = getDriveAccessToken();
-  if (!idToken || !driveToken) {
-    throw new Error('Google Drive session required. Please sign in with Google to authorize Drive access.');
-  }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+  if (driveToken) headers['X-Drive-Token'] = driveToken;
+  if (adminToken) headers['X-Admin-Authorization'] = `Bearer ${adminToken}`;
 
   const res = await fetch('/api/drive/ensure-folder', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-      'X-Drive-Token': driveToken,
-    },
+    headers,
     body: JSON.stringify({ folderName, parentId: parentId || '' }),
   });
 
   if (!res.ok) {
     if (res.status === 401) {
-      clearDriveAccessToken();
-      throw new Error('Your Google Drive authorization expired. Please sign in with Google again to reconnect Drive.');
+      if (driveToken) clearDriveAccessToken();
+      const { message, code } = await parseErrorPayload(
+        res,
+        'Central Google Drive credentials are not configured on the server.'
+      );
+      throw new ApiError(message, 401, code || 'DRIVE_AUTH_REQUIRED');
     }
     throw new Error(await parseErrorMessage(res, 'Could not create or find Google Drive folder.'));
   }
@@ -295,31 +309,33 @@ export async function uploadStagedToDrive(params: {
   studentEmail: string;
   existingDriveFileId?: string;
   pdfBase64?: string;
+  adminToken?: string | null;
 }): Promise<DriveUploadResponse> {
   const idToken = await getFirebaseIdToken();
   const driveToken = getDriveAccessToken();
-  if (!idToken || !driveToken) {
-    throw new Error('Google Drive authorization required.');
-  }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+  if (driveToken) headers['X-Drive-Token'] = driveToken;
+  if (params.adminToken) headers['X-Admin-Authorization'] = `Bearer ${params.adminToken}`;
+
+  const { adminToken: _omitAdminToken, ...bodyPayload } = params;
 
   const res = await fetch('/api/drive/upload-staged', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-      'X-Drive-Token': driveToken,
-    },
-    body: JSON.stringify(params),
+    headers,
+    body: JSON.stringify(bodyPayload),
   });
 
   if (!res.ok) {
     if (res.status === 401) {
-      clearDriveAccessToken();
-      throw new ApiError(
-        'Your Google Drive authorization expired. Please sign in with Google again to reconnect Drive.',
-        401,
-        'DRIVE_AUTH_EXPIRED'
+      if (driveToken) clearDriveAccessToken();
+      const { message, code } = await parseErrorPayload(
+        res,
+        'Central Google Drive credentials are not configured on the server.'
       );
+      throw new ApiError(message, 401, code || 'DRIVE_AUTH_EXPIRED');
     }
     const { message, code } = await parseErrorPayload(res, 'Could not upload PDF to Google Drive.');
     throw new ApiError(message, res.status, code);
@@ -330,23 +346,23 @@ export async function uploadStagedToDrive(params: {
   );
 }
 
-export async function fetchDrivePdfBlobUrl(driveFileId: string): Promise<string> {
+export async function fetchDrivePdfBlobUrl(
+  driveFileId: string,
+  adminToken?: string | null
+): Promise<string> {
   const idToken = await getFirebaseIdToken();
   const driveToken = getDriveAccessToken();
-  if (!idToken || !driveToken) {
-    throw new Error('Google Drive authorization required to stream Drive file.');
-  }
+  const headers: Record<string, string> = {};
+  if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+  if (driveToken) headers['X-Drive-Token'] = driveToken;
+  if (adminToken) headers['X-Admin-Authorization'] = `Bearer ${adminToken}`;
 
   const res = await fetch(`/api/drive/download/${encodeURIComponent(driveFileId)}`, {
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'X-Drive-Token': driveToken,
-    },
+    headers,
   });
   if (!res.ok) {
-    if (res.status === 401) {
+    if (res.status === 401 && driveToken) {
       clearDriveAccessToken();
-      throw new Error('Your Google Drive authorization expired. Please sign in with Google again to stream Drive files.');
     }
     throw new Error(await parseErrorMessage(res, 'Failed to stream PDF from Google Drive.'));
   }
@@ -354,23 +370,27 @@ export async function fetchDrivePdfBlobUrl(driveFileId: string): Promise<string>
   return URL.createObjectURL(blob);
 }
 
-export async function deleteDriveFile(driveFileId: string): Promise<void> {
+export async function deleteDriveFile(
+  driveFileId: string,
+  adminToken?: string | null
+): Promise<void> {
   if (!driveFileId) return;
   const idToken = await getFirebaseIdToken();
   const driveToken = getDriveAccessToken();
-  if (!idToken || !driveToken) return;
+  if (!idToken && !adminToken) return;
+
+  const headers: Record<string, string> = {};
+  if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+  if (driveToken) headers['X-Drive-Token'] = driveToken;
+  if (adminToken) headers['X-Admin-Authorization'] = `Bearer ${adminToken}`;
 
   const res = await fetch(`/api/drive/file/${encodeURIComponent(driveFileId)}`, {
     method: 'DELETE',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'X-Drive-Token': driveToken,
-    },
+    headers,
   });
   if (!res.ok) {
-    if (res.status === 401) {
+    if (res.status === 401 && driveToken) {
       clearDriveAccessToken();
-      throw new Error('Your Google Drive authorization expired. Please sign in with Google again.');
     }
     throw new Error(await parseErrorMessage(res, 'Failed to delete file in Google Drive.'));
   }
@@ -382,20 +402,20 @@ export async function syncFilesFromDrive(params?: {
   folderIds?: string[];
   trackedDriveFileIds?: string[];
   verifyOnly?: boolean;
+  adminToken?: string | null;
 }): Promise<DriveSyncFromDriveResponse> {
   const idToken = await getFirebaseIdToken();
   const driveToken = getDriveAccessToken();
-  if (!idToken || !driveToken) {
-    throw new Error('Google Drive authorization required to sync files from Drive.');
-  }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+  if (driveToken) headers['X-Drive-Token'] = driveToken;
+  if (params?.adminToken) headers['X-Admin-Authorization'] = `Bearer ${params.adminToken}`;
 
   const res = await fetch('/api/drive/sync-files', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-      'X-Drive-Token': driveToken,
-    },
+    headers,
     body: JSON.stringify({
       rootFolderId: params?.rootFolderId || '',
       rootFolderName: params?.rootFolderName || '',
@@ -406,9 +426,8 @@ export async function syncFilesFromDrive(params?: {
   });
 
   if (!res.ok) {
-    if (res.status === 401) {
+    if (res.status === 401 && driveToken) {
       clearDriveAccessToken();
-      throw new Error('Your Google Drive authorization expired. Please sign in with Google again to reconnect Drive.');
     }
     throw new Error(await parseErrorMessage(res, 'Could not sync files from Google Drive.'));
   }

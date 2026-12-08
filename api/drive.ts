@@ -4,7 +4,10 @@ import {
   BOOTSTRAPPED_ADMIN_EMAILS,
   confinePath,
   escapeDriveQuery,
+  getAdminBearer,
   getDriveToken,
+  getServerDriveAccessToken,
+  isServerDriveConfigured,
   readJsonBody,
   SAFE_ID_REGEX,
   sanitizeFilename,
@@ -124,7 +127,8 @@ async function handleUploadStaged(
   res: VercelResponse,
   driveToken: string,
   callerUid: string,
-  callerEmail: string
+  callerEmail: string,
+  usingServerToken: boolean
 ): Promise<void> {
   if (req.method !== 'POST') {
     sendJson(res, 405, { error: 'Method not allowed.' });
@@ -138,8 +142,10 @@ async function handleUploadStaged(
     typeof body.targetFileName === 'string' ? body.targetFileName : 'submission.pdf'
   );
   const studentEmail = typeof body.studentEmail === 'string' ? body.studentEmail.trim().toLowerCase() : '';
-  const existingDriveFileId =
+  const rawExistingDriveFileId =
     typeof body.existingDriveFileId === 'string' ? body.existingDriveFileId.trim() : '';
+  // Only allow in-place overwrite of an existing Drive file when caller is an authenticated Firebase user
+  const existingDriveFileId = usingServerToken && !callerUid ? '' : rawExistingDriveFileId;
 
   if (!SAFE_ID_REGEX.test(stagedFileId)) {
     sendJson(res, 400, { error: 'Invalid staged file ID.' });
@@ -161,7 +167,10 @@ async function handleUploadStaged(
   let pdfBytes: Buffer;
   if (fs.existsSync(pdfPath) && fs.existsSync(metaPath)) {
     const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as VaultMetadata;
-    const canUpload = meta.ownerUid === callerUid || BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail);
+    const canUpload =
+      (usingServerToken && meta.ownerUid === 'student_portal') ||
+      (callerUid && meta.ownerUid === callerUid) ||
+      BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail);
     if (!canUpload) {
       sendJson(res, 403, { error: 'Permission denied to upload this document.' });
       return;
@@ -923,39 +932,90 @@ async function handleSyncFiles(req: VercelRequest, res: VercelResponse, driveTok
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   try {
-    const caller = await verifyFirebaseCaller(req);
-    if (!caller) {
-      sendJson(res, 401, { error: 'Sign in with Google first.' });
-      return;
-    }
-
-    const driveToken = getDriveToken(req);
-    if (!driveToken) {
-      sendJson(res, 401, { error: 'Google Drive authorization token missing.' });
-      return;
-    }
-
     const segments = resolveDriveSegments(req);
     const [action, param] = segments;
 
-    if (action === 'ensure-folder') {
-      await handleEnsureFolder(req, res, driveToken);
+    if (action === 'status') {
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { error: 'Method not allowed.' });
+        return;
+      }
+      sendJson(res, 200, { serverDriveConfigured: isServerDriveConfigured() });
       return;
     }
-    if (action === 'upload-staged') {
-      await handleUploadStaged(req, res, driveToken, caller.uid, (caller.email || '').toLowerCase());
+
+    const caller = await verifyFirebaseCaller(req);
+    const adminSession = getAdminBearer(req);
+    const clientDriveToken = getDriveToken(req);
+
+    // For additive upload endpoints, allow central server Drive credentials when client Drive token is absent
+    if (action === 'ensure-folder' || action === 'upload-staged') {
+      let effectiveDriveToken = caller && clientDriveToken ? clientDriveToken : '';
+      let usingServerToken = false;
+
+      if (!effectiveDriveToken && isServerDriveConfigured()) {
+        const serverToken = await getServerDriveAccessToken();
+        if (serverToken) {
+          effectiveDriveToken = serverToken;
+          usingServerToken = true;
+        }
+      }
+
+      if (!effectiveDriveToken) {
+        sendJson(res, 401, {
+          error:
+            'Google Drive is not configured on this server yet. Set server-side Google Drive credentials in deployment environment variables.',
+          code: 'DRIVE_AUTH_REQUIRED',
+        });
+        return;
+      }
+
+      if (action === 'ensure-folder') {
+        await handleEnsureFolder(req, res, effectiveDriveToken);
+        return;
+      }
+
+      await handleUploadStaged(
+        req,
+        res,
+        effectiveDriveToken,
+        caller?.uid || (adminSession ? `admin:${adminSession.sub}` : ''),
+        (caller?.email || (adminSession ? adminSession.sub : '')).toLowerCase(),
+        usingServerToken
+      );
       return;
     }
+
+    // Privileged Drive endpoints (sync, download, delete): allow verified Firebase caller + client Drive token,
+    // OR verified Admin session + server-side Central Drive credentials (no Google Drive sign-in popup needed)
+    let privilegedDriveToken = caller && clientDriveToken ? clientDriveToken : '';
+    if (!privilegedDriveToken && (adminSession || (caller && BOOTSTRAPPED_ADMIN_EMAILS.has(caller.email.toLowerCase()))) && isServerDriveConfigured()) {
+      privilegedDriveToken = (await getServerDriveAccessToken()) || '';
+    }
+
+    if (!caller && !adminSession) {
+      sendJson(res, 401, { error: 'Admin authentication required.' });
+      return;
+    }
+
+    if (!privilegedDriveToken) {
+      sendJson(res, 401, {
+        error: 'Google Drive credentials are not active on this server.',
+        code: 'DRIVE_AUTH_REQUIRED',
+      });
+      return;
+    }
+
     if (action === 'sync-files') {
-      await handleSyncFiles(req, res, driveToken);
+      await handleSyncFiles(req, res, privilegedDriveToken);
       return;
     }
     if (action === 'download' && param) {
-      await handleDownload(req, res, driveToken, param);
+      await handleDownload(req, res, privilegedDriveToken, param);
       return;
     }
     if (action === 'file' && param) {
-      await handleDeleteFile(req, res, driveToken, param);
+      await handleDeleteFile(req, res, privilegedDriveToken, param);
       return;
     }
 

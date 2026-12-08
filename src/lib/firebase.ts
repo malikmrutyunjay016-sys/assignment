@@ -23,7 +23,7 @@ export const auth = getAuth(app);
 const driveProvider = new GoogleAuthProvider();
 driveProvider.addScope('https://www.googleapis.com/auth/drive.file');
 driveProvider.addScope('https://www.googleapis.com/auth/drive.readonly');
-driveProvider.setCustomParameters({ prompt: 'select_account consent' });
+driveProvider.setCustomParameters({ prompt: 'select_account' });
 
 // Strict in-memory caching for Google Drive OAuth access token (never localStorage/sessionStorage)
 let isSigningIn = false;
