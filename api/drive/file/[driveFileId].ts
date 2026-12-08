@@ -4,7 +4,7 @@ import {
   verifyFirebaseCaller,
   type VercelRequest,
   type VercelResponse,
-} from '../../_adminAuth';
+} from '../../_adminAuth.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   if (req.method !== 'DELETE') {

@@ -111,6 +111,13 @@ const SESSION_SECRET = (() => {
       .update(`mathspcb-admin-session:${envAdmin.adminId.toLowerCase()}:${envAdmin.passcode}`)
       .digest('hex');
   }
+  const setupKeyword = getEnvSetupKeyword();
+  if (setupKeyword) {
+    return crypto
+      .createHash('sha256')
+      .update(`mathspcb-admin-keyword-session:${setupKeyword}`)
+      .digest('hex');
+  }
   return crypto.randomBytes(32).toString('hex');
 })();
 

@@ -11,7 +11,7 @@ import {
 } from './lib/firebase';
 import { CENTRAL_DRIVE_EMAIL } from './types/portal';
 
-type ActiveRoute = 'student' | 'admin' | 'policy';
+type ActiveRoute = 'student' | 'admin';
 
 export default function App() {
   const [route, setRoute] = useState<ActiveRoute>('student');
@@ -169,60 +169,6 @@ export default function App() {
                 setAdminId(null);
               }}
             />
-          )}
-
-          {route === 'policy' && (
-            <section className="max-w-4xl mx-auto px-6 py-10 space-y-6">
-              <div className="bg-white border border-slate-200 rounded-xl p-8 space-y-6">
-                <div>
-                  <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-                    Document Storage, Compression & Access Policy
-                  </h1>
-                  <p className="text-sm text-slate-600 mt-1">
-                    Departmental standards for assignment and laboratory report archival.
-                  </p>
-                </div>
-
-                <div className="divide-y divide-slate-200 text-sm text-slate-700">
-                  <div className="py-4">
-                    <h2 className="font-semibold text-slate-900 mb-1">
-                      01. Central Google Drive Folder Hierarchy
-                    </h2>
-                    <p className="leading-relaxed">
-                      All academic records are archived under the department Google Drive account{' '}
-                      <span className="font-mono text-slate-900">{CENTRAL_DRIVE_EMAIL}</span>. Each academic session creates a dedicated folder, with separate subfolders automatically provisioned for every semester.
-                    </p>
-                  </div>
-
-                  <div className="py-4">
-                    <h2 className="font-semibold text-slate-900 mb-1">
-                      02. Automated 700 KB PDF Compression
-                    </h2>
-                    <p className="leading-relaxed">
-                      Only PDF files are accepted. Documents larger than 700 KB are automatically processed by our dedicated backend Ghostscript optimization pipeline across progressive resolution tiers until the final file size is strictly 700 KB or below.
-                    </p>
-                  </div>
-
-                  <div className="py-4">
-                    <h2 className="font-semibold text-slate-900 mb-1">
-                      03. Mandatory Submission Metadata
-                    </h2>
-                    <p className="leading-relaxed">
-                      Every upload and edit requires Student Full Name, College Roll No, University Roll No, Subject, and Professor Name alongside the target Academic Session and Semester.
-                    </p>
-                  </div>
-
-                  <div className="py-4">
-                    <h2 className="font-semibold text-slate-900 mb-1">
-                      04. Restricted Permissions & File Retrieval
-                    </h2>
-                    <p className="leading-relaxed">
-                      Students can submit and edit assignments directly without creating an account using their unique Submission Receipt ID. Public link sharing is disabled: uploaded PDFs in Google Drive grant read access only to the department administrator (and optionally the student&apos;s email when provided), and vault retrieval routes verify per-file cryptographic tokens or administrator credentials on every request.
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </section>
           )}
         </main>
 

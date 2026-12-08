@@ -244,6 +244,7 @@ export function AdminPortal({
       setPapers([]);
       setStudents([]);
       setSubmissions([]);
+      setProfessors([]);
       setDriveConfig(null);
       return;
     }
@@ -466,6 +467,9 @@ export function AdminPortal({
       setSetupKeyword('');
       setInputPassword('');
       setConfirmPassword('');
+      if ('notice' in res && typeof res.notice === 'string' && res.notice) {
+        setFeedback({ kind: 'success', text: res.notice });
+      }
       onAdminAuthenticated(res.token, res.adminId);
     } catch (err: unknown) {
       if (!registerMode && err instanceof ApiError && (err.status === 404 || err.code === 'ADMIN_NOT_CONFIGURED')) {
@@ -1945,7 +1949,7 @@ export function AdminPortal({
                           <td className="py-3 px-4 text-xs font-medium text-slate-800">
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-800">
                               {sem.academicLevel || 'UG'}
-                              {sem.academicLevel === 'UG' && sem.ugTrack ? ` (${sem.ugTrack})` : ''}
+                              {(sem.academicLevel || 'UG') === 'UG' && sem.ugTrack ? ` (${sem.ugTrack})` : ''}
                             </span>
                           </td>
                           <td className="py-3 px-4 text-xs">
@@ -2294,7 +2298,7 @@ export function AdminPortal({
                         <td className="py-3 px-4 text-xs font-medium text-slate-800">
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-800">
                             {p.academicLevel || 'UG'}
-                            {p.academicLevel === 'UG' && p.ugTrack ? ` (${p.ugTrack})` : ''}
+                            {(p.academicLevel || 'UG') === 'UG' && p.ugTrack ? ` (${p.ugTrack})` : ''}
                           </span>
                         </td>
                         <td className="py-3 px-4 text-xs text-slate-700">

@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { fileURLToPath } from 'node:url';
+import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 
 export interface VercelRequest extends IncomingMessage {
@@ -22,14 +23,22 @@ export const BOOTSTRAPPED_ADMIN_EMAILS = new Set([
 ]);
 
 export const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+export const MAX_PDF_BYTES = 700_000;
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
-const ADMIN_AUTH_FILE = path.resolve(os.tmpdir(), 'mathspcb-portal-data', 'admin-auth.json');
-const ADMIN_USERS_FILE = path.resolve(os.tmpdir(), 'mathspcb-portal-data', 'admin-users.json');
+export const DATA_DIR = path.resolve(os.tmpdir(), 'mathspcb-portal-data');
+export const VAULT_DIR = path.resolve(DATA_DIR, 'vault');
 
-export interface StoredAdminAuth {
-  adminId: string;
-  salt: string;
-  hash: string;
+export interface VaultMetadata {
+  stagedFileId: string;
+  vaultSecret: string;
+  ownerUid: string;
+  ownerEmail: string;
+  fileName: string;
+  originalSizeBytes: number;
+  compressedSizeBytes: number;
+  wasCompressed: boolean;
+  profile: string;
   createdAt: string;
 }
 
@@ -40,30 +49,83 @@ export interface AdminTokenPayload {
   exp: number;
 }
 
-function resolveFirebaseProjectId(): string {
-  if (process.env.FIREBASE_PROJECT_ID?.trim()) {
-    return process.env.FIREBASE_PROJECT_ID.trim();
-  }
-  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  if (fs.existsSync(configPath)) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      if (cfg?.projectId && cfg.projectId !== 'remixed-project-id') {
-        return String(cfg.projectId);
-      }
-    } catch {
-      // Ignore parse error
-    }
-  }
-  return '';
+export interface FirebaseAuthVerificationResult {
+  decoded: DecodedIdToken | null;
+  error?: string;
 }
 
-const firebaseProjectId = resolveFirebaseProjectId();
-const adminApp = firebaseProjectId
-  ? getApps().length
-    ? getApp()
-    : initializeApp({ projectId: firebaseProjectId })
-  : null;
+export function confinePath(baseDir: string, fileName: string): string {
+  const safeBase = path.resolve(baseDir);
+  const resolved = path.resolve(safeBase, fileName);
+  if (!resolved.startsWith(safeBase + path.sep)) {
+    throw new Error('Invalid file path');
+  }
+  return resolved;
+}
+
+export function sanitizeFilename(name: string): string {
+  const base = path.basename(name).replace(/[^a-zA-Z0-9._\-\s]/g, '_').trim();
+  const safe = base || 'document.pdf';
+  return safe.toLowerCase().endsWith('.pdf') ? safe : `${safe}.pdf`;
+}
+
+export function getDriveToken(req: VercelRequest): string | null {
+  const hdr = req.headers['x-drive-token'];
+  if (typeof hdr !== 'string' || !hdr.trim()) return null;
+  return hdr.trim();
+}
+
+const DEFAULT_FIREBASE_PROJECT_ID = 'gen-lang-client-0743522657';
+
+function resolveFirebaseProjectId(): string {
+  const envProject = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  if (envProject && envProject !== 'remixed-project-id') {
+    return envProject;
+  }
+
+  const candidatePaths: string[] = [path.resolve(process.cwd(), 'firebase-applet-config.json')];
+  try {
+    const currentDir = path.dirname(fileURLToPath(import.meta.url));
+    candidatePaths.push(path.resolve(currentDir, '..', 'firebase-applet-config.json'));
+  } catch {
+    // Ignore import.meta.url resolution errors in non-file runtimes
+  }
+
+  for (const configPath of candidatePaths) {
+    try {
+      if (fs.existsSync(configPath)) {
+        const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { projectId?: unknown };
+        if (typeof cfg?.projectId === 'string' && cfg.projectId.trim() && cfg.projectId !== 'remixed-project-id') {
+          return cfg.projectId.trim();
+        }
+      }
+    } catch {
+      // Try next candidate path
+    }
+  }
+
+  return DEFAULT_FIREBASE_PROJECT_ID;
+}
+
+let cachedAdminApp: App | null | undefined;
+
+function getFirebaseAdminApp(): App | null {
+  if (cachedAdminApp !== undefined) {
+    return cachedAdminApp;
+  }
+  const projectId = resolveFirebaseProjectId();
+  if (!projectId) {
+    cachedAdminApp = null;
+    return null;
+  }
+  try {
+    cachedAdminApp = getApps().length ? getApp() : initializeApp({ projectId });
+    return cachedAdminApp;
+  } catch {
+    cachedAdminApp = null;
+    return null;
+  }
+}
 
 function stripMatchingQuotes(value: string): string {
   const trimmed = value.trim();
@@ -105,10 +167,18 @@ function getSessionSecret(): string {
       .update(`mathspcb-admin-session:${envAdmin.adminId.toLowerCase()}:${envAdmin.passcode}`)
       .digest('hex');
   }
+  const setupKeyword = getEnvSetupKeyword();
+  if (setupKeyword) {
+    return crypto
+      .createHash('sha256')
+      .update(`mathspcb-admin-keyword-session:${setupKeyword}`)
+      .digest('hex');
+  }
   return FALLBACK_SESSION_SECRET;
 }
 
 export function sendJson(res: VercelResponse, statusCode: number, payload: unknown): void {
+  if (res.writableEnded) return;
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
@@ -186,48 +256,39 @@ export function verifyAdminToken(token: string): AdminTokenPayload | null {
   }
 }
 
-export function readStoredAdminAuth(): StoredAdminAuth | null {
-  if (!fs.existsSync(ADMIN_AUTH_FILE)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(ADMIN_AUTH_FILE, 'utf8')) as StoredAdminAuth;
-  } catch {
-    return null;
+export async function verifyFirebaseCallerDetailed(
+  req: VercelRequest
+): Promise<FirebaseAuthVerificationResult> {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+    return { decoded: null, error: 'Missing Authorization Bearer token.' };
   }
-}
-
-export function writeStoredAdminAuth(record: StoredAdminAuth): void {
-  fs.mkdirSync(path.dirname(ADMIN_AUTH_FILE), { recursive: true });
-  fs.writeFileSync(ADMIN_AUTH_FILE, JSON.stringify(record, null, 2), { flag: 'wx', mode: 0o600 });
-}
-
-export function readRegisteredAdmins(): StoredAdminAuth[] {
-  if (!fs.existsSync(ADMIN_USERS_FILE)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(ADMIN_USERS_FILE, 'utf8'));
-    return Array.isArray(parsed) ? (parsed as StoredAdminAuth[]) : [];
-  } catch {
-    return [];
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return { decoded: null, error: 'Empty Authorization Bearer token.' };
   }
-}
-
-export function saveRegisteredAdmins(users: StoredAdminAuth[]): void {
-  fs.mkdirSync(path.dirname(ADMIN_USERS_FILE), { recursive: true });
-  fs.writeFileSync(ADMIN_USERS_FILE, JSON.stringify(users, null, 2), { mode: 0o600 });
+  const adminApp = getFirebaseAdminApp();
+  if (!adminApp) {
+    return {
+      decoded: null,
+      error: 'Firebase Authentication verification is not initialized on this server.',
+    };
+  }
+  try {
+    const decoded = await getAuth(adminApp).verifyIdToken(token);
+    if (!decoded.email_verified || !decoded.email) {
+      return { decoded: null, error: 'Google account email must be verified.' };
+    }
+    return { decoded };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Invalid or expired Firebase ID token.';
+    return { decoded: null, error: message };
+  }
 }
 
 export async function verifyFirebaseCaller(req: VercelRequest): Promise<DecodedIdToken | null> {
-  if (!adminApp) return null;
-  const authHeader = req.headers.authorization;
-  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
-  if (!token) return null;
-  try {
-    const decoded = await getAuth(adminApp).verifyIdToken(token);
-    if (!decoded.email_verified || !decoded.email) return null;
-    return decoded;
-  } catch {
-    return null;
-  }
+  const { decoded } = await verifyFirebaseCallerDetailed(req);
+  return decoded;
 }
 
 export function getAdminBearer(req: VercelRequest): AdminTokenPayload | null {

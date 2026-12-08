@@ -92,7 +92,7 @@ export async function registerAdminWithKeyword(
   keyword: string,
   adminId: string,
   password: string
-): Promise<{ token: string; adminId: string }> {
+): Promise<{ token: string; adminId: string; persisted?: boolean; notice?: string }> {
   const res = await fetch('/api/admin/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -102,7 +102,10 @@ export async function registerAdminWithKeyword(
     const { message, code } = await parseErrorPayload(res, 'Admin registration failed.');
     throw new ApiError(message, res.status, code);
   }
-  return parseJsonOrThrow<{ token: string; adminId: string }>(res, 'Admin registration failed.');
+  return parseJsonOrThrow<{ token: string; adminId: string; persisted?: boolean; notice?: string }>(
+    res,
+    'Admin registration failed.'
+  );
 }
 
 export async function loginAdmin(adminId: string, password: string): Promise<{ token: string; adminId: string }> {
@@ -163,7 +166,10 @@ export async function processPdfOnServer(file: File): Promise<ProcessedPdfRespon
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res, 'Failed to process PDF document.'));
   }
-  return res.json();
+  return parseJsonOrThrow<ProcessedPdfResponse>(
+    res,
+    'PDF processing endpoint did not return a valid response. Ensure the backend API is reachable.'
+  );
 }
 
 export async function fetchVaultPdfBlobUrl(
@@ -230,7 +236,10 @@ export async function ensureDriveFolder(
     }
     throw new Error(await parseErrorMessage(res, 'Could not create or find Google Drive folder.'));
   }
-  return res.json();
+  return parseJsonOrThrow<EnsureDriveFolderResponse>(
+    res,
+    'Google Drive folder endpoint did not return a valid response.'
+  );
 }
 
 export async function uploadStagedToDrive(params: {
@@ -263,7 +272,10 @@ export async function uploadStagedToDrive(params: {
     }
     throw new Error(await parseErrorMessage(res, 'Could not upload PDF to Google Drive.'));
   }
-  return res.json();
+  return parseJsonOrThrow<DriveUploadResponse>(
+    res,
+    'Google Drive upload endpoint did not return a valid response.'
+  );
 }
 
 export async function fetchDrivePdfBlobUrl(driveFileId: string): Promise<string> {
