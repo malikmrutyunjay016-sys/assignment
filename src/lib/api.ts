@@ -15,6 +15,26 @@ export interface ProcessedPdfResponse {
   compressedSizeBytes: number;
   wasCompressed: boolean;
   profile: string;
+  pdfBase64?: string;
+}
+
+export function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const CHUNK_SIZE = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const chunk = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
 }
 
 export interface EnsureDriveFolderResponse {
@@ -274,6 +294,7 @@ export async function uploadStagedToDrive(params: {
   targetFileName: string;
   studentEmail: string;
   existingDriveFileId?: string;
+  pdfBase64?: string;
 }): Promise<DriveUploadResponse> {
   const idToken = await getFirebaseIdToken();
   const driveToken = getDriveAccessToken();

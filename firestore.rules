@@ -212,6 +212,16 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidStagedPdf(data) {
+      return data.keys().hasAll(['submissionId', 'fileName', 'sizeBytes', 'pdfBytes', 'createdAt'])
+        && data.keys().hasOnly(['submissionId', 'fileName', 'sizeBytes', 'pdfBytes', 'createdAt'])
+        && isHighEntropySubmissionId(data.submissionId)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.sizeBytes is int && data.sizeBytes >= 5 && data.sizeBytes <= 716800
+        && data.pdfBytes is bytes && data.pdfBytes.size() >= 5 && data.pdfBytes.size() <= 716800
+        && data.createdAt is timestamp;
+    }
+
     // Collection: admins
     match /admins/{uid} {
       allow get: if isValidId(uid) && (isAdmin() || (isVerifiedUser() && uid == request.auth.uid));
@@ -376,6 +386,25 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'department', 'email', 'updatedAt']);
       allow delete: if isValidId(professorId) && isAdmin();
+    }
+
+    // Collection: stagedPdfs (Temporary <= 700 KB PDF binaries for queued submissions awaiting Drive sync)
+    match /stagedPdfs/{stagedFileId} {
+      allow get: if isHighEntropySubmissionId(stagedFileId) && (
+        isAdmin()
+        || exists(/databases/$(database)/documents/submissions/$(existing().submissionId))
+      );
+      allow list: if false;
+      allow create: if isHighEntropySubmissionId(stagedFileId)
+        && isValidStagedPdf(incoming())
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId));
+      allow update: if false;
+      allow delete: if isHighEntropySubmissionId(stagedFileId) && (
+        isAdmin()
+        || !exists(/databases/$(database)/documents/submissions/$(existing().submissionId))
+        || get(/databases/$(database)/documents/submissions/$(existing().submissionId)).data.status != 'finalized'
+      );
     }
 
     // Collection: driveConfig

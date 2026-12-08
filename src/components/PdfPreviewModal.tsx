@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
+import { Bytes, doc, getDoc } from 'firebase/firestore';
 import { Download, ExternalLink, FileText, Loader2, ShieldAlert, X } from 'lucide-react';
 import { fetchDrivePdfBlobUrl, fetchVaultPdfBlobUrl } from '../lib/api';
-import { getDriveAccessToken } from '../lib/firebase';
+import { db, getDriveAccessToken } from '../lib/firebase';
 import { AssignmentSubmission, formatBytes, safeExternalUrl } from '../types/portal';
 
 interface PdfPreviewModalProps {
@@ -27,14 +28,30 @@ export function PdfPreviewModal({ submission, adminToken, vaultToken, onClose }:
       setBlobUrl(null);
 
       try {
-        // Prefer secure vault if stagedFileId exists, fallback to Drive stream if Drive token available
+        // Prefer secure vault if stagedFileId exists, then Firestore stagedPdfs fallback (for Vercel serverless), then Drive
         if (submission.stagedFileId) {
           try {
             activeUrl = await fetchVaultPdfBlobUrl(submission.stagedFileId, adminToken, vaultToken);
             if (!cancelled) setBlobUrl(activeUrl);
             return;
           } catch {
-            // Fall through to Drive if vault copy was cleaned or inaccessible
+            // Fall through to durable Firestore stagedPdfs copy if ephemeral /tmp vault was cleared
+          }
+
+          try {
+            const stagedSnap = await getDoc(doc(db, 'stagedPdfs', submission.stagedFileId));
+            if (stagedSnap.exists()) {
+              const rawBytesField = stagedSnap.data()?.pdfBytes;
+              if (rawBytesField instanceof Bytes) {
+                const rawBytes = rawBytesField.toUint8Array();
+                const pdfBlob = new Blob([new Uint8Array(rawBytes)], { type: 'application/pdf' });
+                activeUrl = URL.createObjectURL(pdfBlob);
+                if (!cancelled) setBlobUrl(activeUrl);
+                return;
+              }
+            }
+          } catch {
+            // Fall through to Drive stream if stagedPdfs doc was cleaned up after Drive sync
           }
         }
 

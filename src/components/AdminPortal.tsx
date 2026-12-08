@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bytes,
   collection,
   deleteDoc,
   doc,
+  getDoc,
   onSnapshot,
   serverTimestamp,
   setDoc,
@@ -43,6 +45,7 @@ import {
   registerAdminWithKeyword,
   setupAdminCredentials,
   syncFilesFromDrive,
+  uint8ArrayToBase64,
   uploadStagedToDrive,
 } from '../lib/api';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
@@ -1531,12 +1534,26 @@ export function AdminPortal({
       throw new ApiError('file already exist', 409, 'FILE_ALREADY_EXISTS');
     }
 
+    let pdfBase64: string | undefined;
+    try {
+      const stagedSnap = await getDoc(doc(db, 'stagedPdfs', sub.stagedFileId));
+      if (stagedSnap.exists()) {
+        const rawBytesField = stagedSnap.data()?.pdfBytes;
+        if (rawBytesField instanceof Bytes) {
+          pdfBase64 = uint8ArrayToBase64(rawBytesField.toUint8Array());
+        }
+      }
+    } catch {
+      // Fall back to server disk vault if Firestore stagedPdfs lookup is unavailable
+    }
+
     const driveRes = await uploadStagedToDrive({
       stagedFileId: sub.stagedFileId,
       folderId,
       targetFileName,
       studentEmail: sub.ownerEmail,
       existingDriveFileId: sub.driveFileId && sub.driveFolderId === folderId ? sub.driveFileId : undefined,
+      pdfBase64,
     });
 
     try {
@@ -1548,6 +1565,8 @@ export function AdminPortal({
         driveSyncStatus: 'synced',
         updatedAt: serverTimestamp(),
       });
+      await deleteDoc(doc(db, 'stagedPdfs', sub.stagedFileId)).catch(() => undefined);
+      await deleteVaultFile(sub.stagedFileId, adminToken).catch(() => undefined);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `submissions/${sub.id}`);
     }
@@ -1700,6 +1719,7 @@ export function AdminPortal({
                   deletedCount += 1;
                   if (sub.stagedFileId) {
                     void deleteVaultFile(sub.stagedFileId, adminToken).catch(() => undefined);
+                    void deleteDoc(doc(db, 'stagedPdfs', sub.stagedFileId)).catch(() => undefined);
                   }
                 } catch (delErr) {
                   console.error('Failed to remove deleted Drive submission from Firestore:', sub.id, delErr);
@@ -3785,6 +3805,7 @@ export function AdminPortal({
                                     }
                                     if (sub.stagedFileId) {
                                       await deleteVaultFile(sub.stagedFileId, adminToken).catch(() => undefined);
+                                      await deleteDoc(doc(db, 'stagedPdfs', sub.stagedFileId)).catch(() => undefined);
                                     }
                                     try {
                                       await deleteDoc(doc(db, 'submissions', sub.id));

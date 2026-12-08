@@ -156,19 +156,32 @@ async function handleUploadStaged(
 
   const pdfPath = confinePath(VAULT_DIR, `${stagedFileId}.pdf`);
   const metaPath = confinePath(VAULT_DIR, `${stagedFileId}.meta.json`);
-  if (!fs.existsSync(pdfPath) || !fs.existsSync(metaPath)) {
-    sendJson(res, 404, { error: 'Compressed PDF not found in staging vault.' });
+  const rawPdfBase64 = typeof body.pdfBase64 === 'string' ? body.pdfBase64.trim() : '';
+
+  let pdfBytes: Buffer;
+  if (fs.existsSync(pdfPath) && fs.existsSync(metaPath)) {
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as VaultMetadata;
+    const canUpload = meta.ownerUid === callerUid || BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail);
+    if (!canUpload) {
+      sendJson(res, 403, { error: 'Permission denied to upload this document.' });
+      return;
+    }
+    pdfBytes = fs.readFileSync(pdfPath);
+  } else if (rawPdfBase64) {
+    // Stateless serverless fallback: Vercel functions do not share /tmp across endpoints or cold starts
+    pdfBytes = Buffer.from(rawPdfBase64, 'base64');
+    const isPdfMagic = pdfBytes.length >= 5 && pdfBytes.subarray(0, 1024).includes(Buffer.from('%PDF-'));
+    if (!isPdfMagic) {
+      sendJson(res, 400, { error: 'Uploaded staged file is not a valid PDF document.' });
+      return;
+    }
+  } else {
+    sendJson(res, 404, {
+      error: 'Compressed PDF not found in staging vault. Please re-upload the PDF file and try again.',
+    });
     return;
   }
 
-  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as VaultMetadata;
-  const canUpload = meta.ownerUid === callerUid || BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail);
-  if (!canUpload) {
-    sendJson(res, 403, { error: 'Permission denied to upload this document.' });
-    return;
-  }
-
-  const pdfBytes = fs.readFileSync(pdfPath);
   if (pdfBytes.length > 716_800) {
     sendJson(res, 422, { error: 'File exceeds 700 KB limit.' });
     return;
@@ -264,7 +277,7 @@ async function handleUploadStaged(
           Authorization: `Bearer ${driveToken}`,
           'Content-Type': 'application/pdf',
         },
-        body: pdfBytes,
+        body: new Uint8Array(pdfBytes),
       }
     );
 

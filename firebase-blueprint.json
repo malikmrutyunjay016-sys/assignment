@@ -531,6 +531,36 @@
         }
       },
       "required": ["name", "department", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "StagedPdf": {
+      "title": "StagedPdf",
+      "description": "Temporary binary staging record (<= 700 KB PDF) for queued submissions awaiting Google Drive sync.",
+      "type": "object",
+      "properties": {
+        "submissionId": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "sizeBytes": {
+          "type": "integer"
+        },
+        "pdfBytes": {
+          "type": "string",
+          "format": "byte"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["submissionId", "fileName", "sizeBytes", "pdfBytes", "createdAt"]
     }
   },
   "firestore": {
@@ -557,6 +587,10 @@
     "/submissions/{submissionId}": {
       "schema": { "$ref": "#/entities/AssignmentSubmission" },
       "description": "Student assignment and report PDF submissions."
+    },
+    "/stagedPdfs/{stagedFileId}": {
+      "schema": { "$ref": "#/entities/StagedPdf" },
+      "description": "Temporary <= 700 KB PDF binary payloads for pending submissions awaiting Drive sync."
     },
     "/professors/{professorId}": {
       "schema": { "$ref": "#/entities/AcademicProfessor" },

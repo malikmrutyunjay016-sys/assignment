@@ -115,6 +115,7 @@ export default async function handler(req: MulterRequest, res: VercelResponse): 
       compressedSizeBytes: file.buffer.length,
       wasCompressed: false,
       profile: 'original-under-limit',
+      pdfBase64: file.buffer.toString('base64'),
     });
   } catch (err: unknown) {
     if (fs.existsSync(vaultOutput)) {

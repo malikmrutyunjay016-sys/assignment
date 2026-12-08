@@ -149,6 +149,7 @@ export default function App() {
             <StudentPortal
               user={user}
               hasDriveToken={hasDriveToken}
+              isAdminSession={Boolean(adminToken)}
             />
           )}
 

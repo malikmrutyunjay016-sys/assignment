@@ -545,6 +545,8 @@ async function startServer() {
       };
       fs.writeFileSync(vaultMetaPath, JSON.stringify(meta, null, 2));
 
+      const compressedBuffer = fs.readFileSync(vaultOutput);
+
       return res.json({
         stagedFileId,
         vaultToken: vaultSecret,
@@ -553,6 +555,7 @@ async function startServer() {
         compressedSizeBytes: result.compressedBytes,
         wasCompressed: result.wasCompressed,
         profile: result.profile,
+        pdfBase64: compressedBuffer.toString('base64'),
       });
     } catch (err: unknown) {
       if (fs.existsSync(vaultOutput)) fs.unlinkSync(vaultOutput);
@@ -772,18 +775,29 @@ async function startServer() {
 
     const pdfPath = confinePath(VAULT_DIR, `${stagedFileId}.pdf`);
     const metaPath = confinePath(VAULT_DIR, `${stagedFileId}.meta.json`);
-    if (!fs.existsSync(pdfPath) || !fs.existsSync(metaPath)) {
-      return res.status(404).json({ error: 'Compressed PDF not found in staging vault.' });
-    }
-
-    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as VaultMetadata;
+    const rawPdfBase64 = typeof req.body?.pdfBase64 === 'string' ? req.body.pdfBase64.trim() : '';
     const callerEmail = (caller.email || '').toLowerCase();
-    const canUpload = meta.ownerUid === caller.uid || BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail);
-    if (!canUpload) {
-      return res.status(403).json({ error: 'Permission denied to upload this document.' });
+
+    let pdfBytes: Buffer;
+    if (fs.existsSync(pdfPath) && fs.existsSync(metaPath)) {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as VaultMetadata;
+      const canUpload = meta.ownerUid === caller.uid || BOOTSTRAPPED_ADMIN_EMAILS.has(callerEmail);
+      if (!canUpload) {
+        return res.status(403).json({ error: 'Permission denied to upload this document.' });
+      }
+      pdfBytes = fs.readFileSync(pdfPath);
+    } else if (rawPdfBase64) {
+      pdfBytes = Buffer.from(rawPdfBase64, 'base64');
+      const isPdfMagic = pdfBytes.length >= 5 && pdfBytes.subarray(0, 1024).includes(Buffer.from('%PDF-'));
+      if (!isPdfMagic) {
+        return res.status(400).json({ error: 'Uploaded staged file is not a valid PDF document.' });
+      }
+    } else {
+      return res.status(404).json({
+        error: 'Compressed PDF not found in staging vault. Please re-upload the PDF file and try again.',
+      });
     }
 
-    const pdfBytes = fs.readFileSync(pdfPath);
     if (pdfBytes.length > 716_800) {
       return res.status(422).json({ error: 'File exceeds 700 KB limit.' });
     }
@@ -877,7 +891,7 @@ async function startServer() {
               Authorization: `Bearer ${driveToken}`,
               'Content-Type': 'application/pdf',
             },
-            body: pdfBytes,
+            body: new Uint8Array(pdfBytes),
           }
         );
 

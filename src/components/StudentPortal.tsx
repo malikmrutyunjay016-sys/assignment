@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bytes,
   collection,
   deleteDoc,
   doc,
@@ -10,6 +11,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import {
@@ -29,6 +31,7 @@ import {
 } from 'lucide-react';
 import {
   ApiError,
+  base64ToUint8Array,
   deleteDriveFile,
   deleteVaultFile,
   ensureDriveFolder,
@@ -61,6 +64,7 @@ import { PdfPreviewModal } from './PdfPreviewModal';
 interface StudentPortalProps {
   user: User | null;
   hasDriveToken: boolean;
+  isAdminSession?: boolean;
 }
 
 interface StoredReceipt {
@@ -116,7 +120,10 @@ function saveStoredReceipts(receipts: StoredReceipt[]): void {
   }
 }
 
-export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
+export function StudentPortal({ user, hasDriveToken, isAdminSession = false }: StudentPortalProps) {
+  const isAdminUser = Boolean(
+    isAdminSession || (user?.emailVerified && isBootstrappedAdminEmail(user.email))
+  );
   const [sessions, setSessions] = useState<AcademicSession[]>([]);
   const [semesters, setSemesters] = useState<AcademicSemester[]>([]);
   const [papers, setPapers] = useState<AcademicPaper[]>([]);
@@ -853,6 +860,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
           if (editingSubmission.stagedFileId && editingSubmission.stagedFileId !== processedPdf.stagedFileId) {
             const oldToken = vaultTokenByFileId[editingSubmission.stagedFileId];
             await deleteVaultFile(editingSubmission.stagedFileId, null, oldToken).catch(() => undefined);
+            await deleteDoc(doc(db, 'stagedPdfs', editingSubmission.stagedFileId)).catch(() => undefined);
           }
           stagedFileId = processedPdf.stagedFileId;
           fileName = processedPdf.fileName;
@@ -872,6 +880,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
                 editingSubmission.semesterId === targetSemester.id && editingSubmission.driveFolderId === paperFolderId
                   ? editingSubmission.driveFileId
                   : undefined,
+              pdfBase64: processedPdf.pdfBase64,
             });
             driveFileId = driveRes.driveFileId;
             driveFolderId = paperFolderId;
@@ -918,7 +927,24 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
 
         const subRef = doc(db, 'submissions', editingSubmission.id);
         try {
-          await updateDoc(subRef, updatePayload);
+          if (processedPdf && driveSyncStatus === 'pending_drive_sync' && processedPdf.pdfBase64) {
+            const rawBytes = base64ToUint8Array(processedPdf.pdfBase64);
+            const batch = writeBatch(db);
+            batch.update(subRef, updatePayload);
+            batch.set(doc(db, 'stagedPdfs', stagedFileId), {
+              submissionId: editingSubmission.id,
+              fileName: fileName.slice(0, 200),
+              sizeBytes: rawBytes.length,
+              pdfBytes: Bytes.fromUint8Array(rawBytes),
+              createdAt: serverTimestamp(),
+            });
+            await batch.commit();
+          } else {
+            await updateDoc(subRef, updatePayload);
+            if (driveSyncStatus === 'synced' && stagedFileId) {
+              await deleteDoc(doc(db, 'stagedPdfs', stagedFileId)).catch(() => undefined);
+            }
+          }
         } catch (err) {
           handleFirestoreError(err, OperationType.UPDATE, `submissions/${editingSubmission.id}`);
         }
@@ -947,6 +973,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
             folderId: paperFolderId,
             targetFileName: driveTargetName,
             studentEmail: normalizedEmail,
+            pdfBase64: processedPdf.pdfBase64,
           });
           driveFileId = driveRes.driveFileId;
           driveFolderId = paperFolderId;
@@ -957,38 +984,54 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
         const submissionId = generateHighEntropyId('sub');
         const ownerUid = user?.uid || getOrCreateDeviceOwnerUid();
         const newDocRef = doc(db, 'submissions', submissionId);
+        const submissionDocPayload = {
+          ownerUid,
+          ownerEmail: normalizedEmail,
+          studentName: studentName.trim(),
+          collegeRollNo: collegeRollNo.trim(),
+          universityRollNo: universityRollNo.trim(),
+          subject: subject.trim(),
+          courseType: courseType || '',
+          paperCode: paperCode.trim().slice(0, LIMITS.PAPER_CODE_MAX),
+          semesterParity: targetParity,
+          academicLevel: targetSemester.academicLevel || 'UG',
+          ugTrack: targetSemester.ugTrack || '',
+          professorName: professorName.trim(),
+          documentType,
+          sessionId: targetSession.id,
+          semesterId: targetSemester.id,
+          sessionName: targetSession.name,
+          semesterName: targetSemester.name,
+          fileName: driveSyncStatus === 'synced' ? driveTargetName : processedPdf.fileName,
+          originalSizeBytes: processedPdf.originalSizeBytes,
+          compressedSizeBytes: processedPdf.compressedSizeBytes,
+          wasCompressed: processedPdf.wasCompressed,
+          stagedFileId: processedPdf.stagedFileId,
+          driveFileId,
+          driveFolderId,
+          driveWebViewLink,
+          driveSyncStatus,
+          status: 'submitted',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+
         try {
-          await setDoc(newDocRef, {
-            ownerUid,
-            ownerEmail: normalizedEmail,
-            studentName: studentName.trim(),
-            collegeRollNo: collegeRollNo.trim(),
-            universityRollNo: universityRollNo.trim(),
-            subject: subject.trim(),
-            courseType: courseType || '',
-            paperCode: paperCode.trim().slice(0, LIMITS.PAPER_CODE_MAX),
-            semesterParity: targetParity,
-            academicLevel: targetSemester.academicLevel || 'UG',
-            ugTrack: targetSemester.ugTrack || '',
-            professorName: professorName.trim(),
-            documentType,
-            sessionId: targetSession.id,
-            semesterId: targetSemester.id,
-            sessionName: targetSession.name,
-            semesterName: targetSemester.name,
-            fileName: driveSyncStatus === 'synced' ? driveTargetName : processedPdf.fileName,
-            originalSizeBytes: processedPdf.originalSizeBytes,
-            compressedSizeBytes: processedPdf.compressedSizeBytes,
-            wasCompressed: processedPdf.wasCompressed,
-            stagedFileId: processedPdf.stagedFileId,
-            driveFileId,
-            driveFolderId,
-            driveWebViewLink,
-            driveSyncStatus,
-            status: 'submitted',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          if (driveSyncStatus === 'pending_drive_sync' && processedPdf.pdfBase64) {
+            const rawBytes = base64ToUint8Array(processedPdf.pdfBase64);
+            const batch = writeBatch(db);
+            batch.set(newDocRef, submissionDocPayload);
+            batch.set(doc(db, 'stagedPdfs', processedPdf.stagedFileId), {
+              submissionId,
+              fileName: processedPdf.fileName.slice(0, 200),
+              sizeBytes: rawBytes.length,
+              pdfBytes: Bytes.fromUint8Array(rawBytes),
+              createdAt: serverTimestamp(),
+            });
+            await batch.commit();
+          } else {
+            await setDoc(newDocRef, submissionDocPayload);
+          }
         } catch (err) {
           handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
         }
@@ -1053,6 +1096,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
       if (deleteTarget.stagedFileId) {
         const token = vaultTokenByFileId[deleteTarget.stagedFileId];
         await deleteVaultFile(deleteTarget.stagedFileId, null, token).catch(() => undefined);
+        await deleteDoc(doc(db, 'stagedPdfs', deleteTarget.stagedFileId)).catch(() => undefined);
       }
       try {
         await deleteDoc(doc(db, 'submissions', deleteTarget.id));
@@ -1541,7 +1585,7 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
                     <th className="py-2.5 px-4">Session / Semester</th>
                     <th className="py-2.5 px-4 text-right">Size</th>
                     <th className="py-2.5 px-4">Storage & Status</th>
-                    <th className="py-2.5 px-4 text-right">Actions</th>
+                    {isAdminUser && <th className="py-2.5 px-4 text-right">Actions</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 text-sm">
@@ -1594,36 +1638,38 @@ export function StudentPortal({ user, hasDriveToken }: StudentPortalProps) {
                           </div>
                           <div className="text-slate-500 capitalize">{sub.status}</div>
                         </td>
-                        <td className="py-3 px-4 text-right">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewSubmission(sub)}
-                              title="View PDF"
-                              className="p-1.5 text-slate-600 hover:text-blue-700 hover:bg-blue-50 rounded-md transition-colors cursor-pointer"
-                            >
-                              <Eye className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleStartEdit(sub)}
-                              disabled={locked}
-                              title={locked ? 'Finalized submissions cannot be edited' : 'Edit submission'}
-                              className="p-1.5 text-slate-600 hover:text-blue-700 hover:bg-blue-50 rounded-md transition-colors disabled:opacity-35 cursor-pointer"
-                            >
-                              <Pencil className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeleteTarget(sub)}
-                              disabled={locked}
-                              title={locked ? 'Finalized submissions cannot be deleted' : 'Delete submission'}
-                              className="p-1.5 text-slate-600 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors disabled:opacity-35 cursor-pointer"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </td>
+                        {isAdminUser && (
+                          <td className="py-3 px-4 text-right">
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewSubmission(sub)}
+                                title="View PDF"
+                                className="p-1.5 text-slate-600 hover:text-blue-700 hover:bg-blue-50 rounded-md transition-colors cursor-pointer"
+                              >
+                                <Eye className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleStartEdit(sub)}
+                                disabled={locked}
+                                title={locked ? 'Finalized submissions cannot be edited' : 'Edit submission'}
+                                className="p-1.5 text-slate-600 hover:text-blue-700 hover:bg-blue-50 rounded-md transition-colors disabled:opacity-35 cursor-pointer"
+                              >
+                                <Pencil className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteTarget(sub)}
+                                disabled={locked}
+                                title={locked ? 'Finalized submissions cannot be deleted' : 'Delete submission'}
+                                className="p-1.5 text-slate-600 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors disabled:opacity-35 cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
