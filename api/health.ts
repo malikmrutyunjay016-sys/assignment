@@ -1,4 +1,4 @@
-import { sendJson, type VercelRequest, type VercelResponse } from './_adminAuth.js';
+import { sendJson, type VercelRequest, type VercelResponse } from '../lib/adminAuth.js';
 
 export default function handler(req: VercelRequest, res: VercelResponse): void {
   if (req.method !== 'GET') {

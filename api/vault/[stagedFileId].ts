@@ -12,7 +12,7 @@ import {
   type VaultMetadata,
   type VercelRequest,
   type VercelResponse,
-} from '../_adminAuth.js';
+} from '../../lib/adminAuth.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'DELETE') {

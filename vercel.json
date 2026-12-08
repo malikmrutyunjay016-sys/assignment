@@ -8,6 +8,10 @@
   },
   "rewrites": [
     {
+      "source": "/api/drive/:path*",
+      "destination": "/api/drive?path=:path*"
+    },
+    {
       "source": "/((?!api/).*)",
       "destination": "/index.html"
     }

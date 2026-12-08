@@ -11,7 +11,7 @@ import {
   type VaultMetadata,
   type VercelRequest,
   type VercelResponse,
-} from '../_adminAuth.js';
+} from '../../lib/adminAuth.js';
 
 export const config = {
   api: {
