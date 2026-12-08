@@ -6,8 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
 import multer from 'multer';
 
 dotenv.config();
@@ -53,25 +52,28 @@ for (const dir of [DATA_DIR, TMP_DIR, VAULT_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-// Initialize Firebase Admin Auth ONLY for stateless verifyIdToken() (works on any project without IAM)
+// Stateless Firebase ID token verification using pure-ESM jose + Google public JWKS
+const FIREBASE_JWKS = createRemoteJWKSet(
+  new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
+);
 const firebaseConfigPath = path.resolve(ROOT_DIR, 'firebase-applet-config.json');
-let firebaseProjectId = '';
-if (fs.existsSync(firebaseConfigPath)) {
+let firebaseProjectId = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+if (!firebaseProjectId && fs.existsSync(firebaseConfigPath)) {
   try {
     const cfg = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf8'));
     if (cfg?.projectId && cfg.projectId !== 'remixed-project-id') {
       firebaseProjectId = String(cfg.projectId);
     }
   } catch {
-    // Ignore parse error; verifyIdToken will report unconfigured if accessed
+    // Ignore parse error; verifyFirebaseCaller will reject tokens if projectId is unset
   }
 }
 
-const adminApp = firebaseProjectId
-  ? getApps().length
-    ? getApp()
-    : initializeApp({ projectId: firebaseProjectId })
-  : null;
+interface VerifiedFirebaseUser {
+  uid: string;
+  email: string;
+  email_verified: true;
+}
 
 function stripMatchingQuotes(value: string): string {
   const trimmed = value.trim();
@@ -226,16 +228,27 @@ function saveRegisteredAdmins(users: StoredAdminAuth[]): void {
   fs.writeFileSync(ADMIN_USERS_FILE, JSON.stringify(users, null, 2), { mode: 0o600 });
 }
 
-async function verifyFirebaseCaller(req: Request): Promise<DecodedIdToken | null> {
-  if (!adminApp) return null;
+async function verifyFirebaseCaller(req: Request): Promise<VerifiedFirebaseUser | null> {
+  if (!firebaseProjectId) return null;
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   if (!token) return null;
   try {
-    const decoded = await getAuth(adminApp).verifyIdToken(token);
-    if (!decoded.email_verified || !decoded.email) return null;
-    return decoded;
+    const { payload } = await jwtVerify(token, FIREBASE_JWKS, {
+      algorithms: ['RS256'],
+      issuer: `https://securetoken.google.com/${firebaseProjectId}`,
+      audience: firebaseProjectId,
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const uid = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+    const email = typeof payload.email === 'string' ? payload.email.trim() : '';
+    const emailVerified = payload.email_verified === true;
+    const authTime = typeof payload.auth_time === 'number' ? payload.auth_time : 0;
+    if (!uid || !email || !emailVerified || (authTime && authTime > nowSec + 300)) {
+      return null;
+    }
+    return { uid, email, email_verified: true };
   } catch {
     return null;
   }

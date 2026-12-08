@@ -4,8 +4,13 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
-import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+
+export interface VerifiedFirebaseUser {
+  uid: string;
+  email: string;
+  email_verified: true;
+}
 
 export interface VercelRequest extends IncomingMessage {
   body?: unknown;
@@ -50,7 +55,7 @@ export interface AdminTokenPayload {
 }
 
 export interface FirebaseAuthVerificationResult {
-  decoded: DecodedIdToken | null;
+  decoded: VerifiedFirebaseUser | null;
   error?: string;
 }
 
@@ -76,6 +81,9 @@ export function getDriveToken(req: VercelRequest): string | null {
 }
 
 const DEFAULT_FIREBASE_PROJECT_ID = 'gen-lang-client-0743522657';
+const FIREBASE_JWKS = createRemoteJWKSet(
+  new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
+);
 
 function resolveFirebaseProjectId(): string {
   const envProject = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
@@ -107,24 +115,13 @@ function resolveFirebaseProjectId(): string {
   return DEFAULT_FIREBASE_PROJECT_ID;
 }
 
-let cachedAdminApp: App | null | undefined;
+let cachedFirebaseProjectId: string | undefined;
 
-function getFirebaseAdminApp(): App | null {
-  if (cachedAdminApp !== undefined) {
-    return cachedAdminApp;
+function getFirebaseProjectId(): string {
+  if (cachedFirebaseProjectId === undefined) {
+    cachedFirebaseProjectId = resolveFirebaseProjectId();
   }
-  const projectId = resolveFirebaseProjectId();
-  if (!projectId) {
-    cachedAdminApp = null;
-    return null;
-  }
-  try {
-    cachedAdminApp = getApps().length ? getApp() : initializeApp({ projectId });
-    return cachedAdminApp;
-  } catch {
-    cachedAdminApp = null;
-    return null;
-  }
+  return cachedFirebaseProjectId;
 }
 
 function stripMatchingQuotes(value: string): string {
@@ -267,26 +264,48 @@ export async function verifyFirebaseCallerDetailed(
   if (!token) {
     return { decoded: null, error: 'Empty Authorization Bearer token.' };
   }
-  const adminApp = getFirebaseAdminApp();
-  if (!adminApp) {
+  const projectId = getFirebaseProjectId();
+  if (!projectId) {
     return {
       decoded: null,
-      error: 'Firebase Authentication verification is not initialized on this server.',
+      error: 'Firebase project ID is not configured on this server.',
     };
   }
   try {
-    const decoded = await getAuth(adminApp).verifyIdToken(token);
-    if (!decoded.email_verified || !decoded.email) {
+    const { payload } = await jwtVerify(token, FIREBASE_JWKS, {
+      algorithms: ['RS256'],
+      issuer: `https://securetoken.google.com/${projectId}`,
+      audience: projectId,
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const uid = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+    const email = typeof payload.email === 'string' ? payload.email.trim() : '';
+    const emailVerified = payload.email_verified === true;
+    const authTime = typeof payload.auth_time === 'number' ? payload.auth_time : 0;
+
+    if (!uid) {
+      return { decoded: null, error: 'Invalid Firebase user identifier in token.' };
+    }
+    if (authTime && authTime > nowSec + 300) {
+      return { decoded: null, error: 'Firebase token auth_time is invalid.' };
+    }
+    if (!emailVerified || !email) {
       return { decoded: null, error: 'Google account email must be verified.' };
     }
-    return { decoded };
+    return {
+      decoded: {
+        uid,
+        email,
+        email_verified: true,
+      },
+    };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Invalid or expired Firebase ID token.';
     return { decoded: null, error: message };
   }
 }
 
-export async function verifyFirebaseCaller(req: VercelRequest): Promise<DecodedIdToken | null> {
+export async function verifyFirebaseCaller(req: VercelRequest): Promise<VerifiedFirebaseUser | null> {
   const { decoded } = await verifyFirebaseCallerDetailed(req);
   return decoded;
 }
