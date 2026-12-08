@@ -72,7 +72,6 @@ import {
   SEMESTER_PARITIES,
   SemesterParity,
   StudentRosterEntry,
-  SubmissionStatus,
   UgTrack,
   UG_TRACKS,
 } from '../types/portal';
@@ -3813,7 +3812,6 @@ export function AdminPortal({
                       <th className="py-2.5 px-4">NEP / AEDP</th>
                       <th className="py-2.5 px-4 text-right">Size</th>
                       <th className="py-2.5 px-4">Drive Storage</th>
-                      <th className="py-2.5 px-4">Review Status</th>
                       <th className="py-2.5 px-4 text-right">Actions</th>
                     </tr>
                   </thead>
@@ -3902,35 +3900,6 @@ export function AdminPortal({
                               Push to Drive
                             </button>
                           )}
-                        </td>
-                        <td className="py-3 px-4">
-                          <select
-                            value={sub.status}
-                            onChange={(e) => {
-                              const nextStatus = e.target.value as SubmissionStatus;
-                              setConfirmState({
-                                open: true,
-                                title: 'Update Submission Status?',
-                                description: `Change "${sub.studentName}" (${sub.subject}) status from "${sub.status}" to "${nextStatus}"? Finalized submissions cannot be edited by students.`,
-                                confirmLabel: 'Update Status',
-                                onConfirm: async () => {
-                                  try {
-                                    await updateDoc(doc(db, 'submissions', sub.id), {
-                                      status: nextStatus,
-                                      updatedAt: serverTimestamp(),
-                                    });
-                                  } catch (err) {
-                                    handleFirestoreError(err, OperationType.UPDATE, `submissions/${sub.id}`);
-                                  }
-                                },
-                              });
-                            }}
-                            className="h-8 px-2 text-xs bg-white border border-slate-300 rounded-md capitalize"
-                          >
-                            <option value="submitted">Submitted</option>
-                            <option value="reviewed">Reviewed</option>
-                            <option value="finalized">Finalized</option>
-                          </select>
                         </td>
                         <td className="py-3 px-4 text-right">
                           <div className="inline-flex items-center gap-1.5">
